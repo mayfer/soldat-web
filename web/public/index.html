@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Soldat Web</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <canvas id="game"></canvas>
+    <div class="topbar">
+      <div class="brand">Soldat Web</div>
+      <select id="mapSelect" aria-label="Map"></select>
+      <select id="weaponSelect" aria-label="Weapon"></select>
+      <input id="nameInput" aria-label="Name" maxlength="22" />
+      <button id="respawnButton" type="button">Respawn</button>
+    </div>
+    <div class="hud">
+      <div><span id="transport">offline</span></div>
+      <div><span id="players">0</span> players</div>
+      <div><span id="ammo">--</span></div>
+      <div><span id="fps">--</span> fps <span id="frameMs">-- ms</span></div>
+      <div class="meter"><span id="healthBar"></span></div>
+      <div class="meter reload"><span id="reloadBar"></span></div>
+      <div class="meter jet"><span id="jetBar"></span></div>
+    </div>
+    <script type="module" src="/client.js"></script>
+  </body>
+</html>

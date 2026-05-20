@@ -1,0 +1,101 @@
+import type { ServerWebSocket } from "bun";
+import type { MapListResponse, MapResponse, WeaponListResponse } from "../shared/protocol";
+import { DEFAULT_WEAPON_INDEX } from "../shared/weapons";
+import { DEFAULT_MAP, listMaps, loadMap, normalizeMapName } from "./maps";
+import { GameRoom } from "./room";
+import { bundleClient, serveAsset, servePublic } from "./static";
+import { maybeStartWebTransport } from "./webtransport";
+
+type SocketData = {
+  id: string;
+};
+
+const port = Number(Bun.env.PORT ?? 3000);
+const room = await GameRoom.create();
+room.start();
+
+const server = Bun.serve<SocketData>({
+  hostname: "0.0.0.0",
+  port,
+  async fetch(request, server) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/net") {
+      const upgraded = server.upgrade(request, {
+        data: { id: crypto.randomUUID() },
+      });
+      return upgraded
+        ? undefined
+        : new Response("WebSocket upgrade failed", { status: 400 });
+    }
+
+    if (url.pathname === "/api/maps") {
+      const response: MapListResponse = {
+        maps: await listMaps(),
+        defaultMap: DEFAULT_MAP,
+      };
+      return json(response);
+    }
+
+    if (url.pathname === "/api/weapons") {
+      const response: WeaponListResponse = {
+        weapons: room.getWeaponDefinitions(),
+        defaultWeaponIndex: DEFAULT_WEAPON_INDEX,
+      };
+      return json(response);
+    }
+
+    if (url.pathname.startsWith("/api/map/")) {
+      const name = await normalizeMapName(url.pathname.slice("/api/map/".length));
+      const response: MapResponse = { map: await loadMap(name) };
+      return json(response);
+    }
+
+    if (url.pathname === "/client.js") {
+      return bundleClient();
+    }
+
+    if (url.pathname.startsWith("/assets/")) {
+      return serveAsset(url.pathname);
+    }
+
+    const publicResponse = await servePublic(url.pathname);
+    if (publicResponse) {
+      return publicResponse;
+    }
+
+    return new Response("Not found", { status: 404 });
+  },
+  websocket: {
+    open(ws: ServerWebSocket<SocketData>) {
+      room.addConnection({
+        id: ws.data.id,
+        transport: "websocket",
+        send: (message) => ws.send(message),
+      });
+    },
+    message(ws: ServerWebSocket<SocketData>, message: string | Buffer) {
+      room.handleRawMessage(ws.data.id, message.toString());
+    },
+    close(ws: ServerWebSocket<SocketData>) {
+      room.removeConnection(ws.data.id);
+    },
+  },
+});
+
+await maybeStartWebTransport(room, {
+  port: Number(Bun.env.WT_PORT ?? 4433),
+  certFile: Bun.env.WT_CERT_FILE,
+  keyFile: Bun.env.WT_KEY_FILE,
+});
+
+console.info(`Soldat web server listening on http://127.0.0.1:${server.port}`);
+
+function json(value: unknown): Response {
+  return new Response(JSON.stringify(value), {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
