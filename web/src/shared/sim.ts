@@ -17,6 +17,11 @@ export type InputState = {
   seq: number;
   /** Last client-predicted shot; monotonically increasing and echoed by the server. */
   fireId: number;
+  /** Last completed Drop Weapon action; cumulative so datagram loss cannot erase it. */
+  throwId: number;
+  /** Native knife charge in 60 Hz ticks (0..30, corresponding to frames 1..16 at speed 2). */
+  throwChargeTicks: number;
+  throwWeapon: boolean;
   left: boolean;
   right: boolean;
   up: boolean;
@@ -44,7 +49,8 @@ export type SoldatAnimationName =
   | "rollBack"
   | "prone"
   | "proneMove"
-  | "getUp";
+  | "getUp"
+  | "throwWeapon";
 
 export type SimPlayer = {
   id: string;
@@ -71,6 +77,8 @@ export type SimPlayer = {
   wasFiring: boolean;
   fireCooldown: number;
   weaponIndex: number;
+  primaryWeaponIndex?: number;
+  secondaryWeaponIndex?: number;
   ammoByWeapon: Record<number, number>;
   reloadTimer: number;
   reloadDuration: number;
@@ -86,6 +94,8 @@ export type SimPlayer = {
   bodyAnimation: SoldatAnimationName;
   bodyFrame: number;
   bodyFrameTick: number;
+  /** Native ThrowWeapon uses speed 2 for the knife and speed 1 for gun drops. */
+  bodyAnimationSpeed?: number;
   /** Source-native force accumulated by Control for the next 60 Hz Euler tick. */
   forceX?: number;
   forceY?: number;
@@ -140,6 +150,21 @@ export type SimProjectile = {
   color: string;
 };
 
+export type SimWeaponPickup = {
+  id: number;
+  weaponIndex: number;
+  weaponName: string;
+  ammo: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  ageTicks: number;
+  ttlTicks: number;
+};
+
+export const THROWN_KNIFE_IDENTITY_BIT = 0x8000_0000;
+
 export type ProjectileHit = {
   playerId: string;
   killed: boolean;
@@ -148,6 +173,8 @@ export type ProjectileHit = {
 };
 
 export const SIM_GRAVITY = 1150;
+const SOLDAT_GRAVITY_ACCELERATION = 0.06 * 60 * 60;
+const SOLDAT_BULLET_GRAVITY_ACCELERATION = 0.06 * 2.25 * 60 * 60;
 /** Constants.pas DEFAULT_HEALTH, assigned to STARTHEALTH by the server. */
 export const SOLDAT_DEFAULT_HEALTH = 150;
 
@@ -206,6 +233,7 @@ const SOLDAT_ANIMATION_DEFS: Record<
   prone: { frames: 27, speed: 1, loop: false },
   proneMove: { frames: 28, speed: 2, loop: true },
   getUp: { frames: 25, speed: 1, loop: false },
+  throwWeapon: { frames: 26, speed: 1, loop: false },
 };
 
 export function jetFuelLimitForMap(map: Pick<PmsMap, "jetAmount">): number {
@@ -216,6 +244,9 @@ export function createEmptyInput(): InputState {
   return {
     seq: 0,
     fireId: 0,
+    throwId: 0,
+    throwChargeTicks: 0,
+    throwWeapon: false,
     left: false,
     right: false,
     up: false,
@@ -263,6 +294,8 @@ export function createPlayer(
     wasFiring: false,
     fireCooldown: 0,
     weaponIndex,
+    primaryWeaponIndex: weaponIndex,
+    secondaryWeaponIndex: weaponIndex,
     ammoByWeapon: {},
     reloadTimer: 0,
     reloadDuration: 0,
@@ -1124,9 +1157,13 @@ function setAnimation(
   if (player.bodyAnimation === animation) {
     return;
   }
+  if (player.bodyAnimation === "throwWeapon" && player.input.throwWeapon) {
+    return;
+  }
   player.bodyAnimation = animation;
   player.bodyFrame = safeFrame;
   player.bodyFrameTick = 0;
+  player.bodyAnimationSpeed = undefined;
 }
 
 function advanceSoldatAnimations(player: SimPlayer): void {
@@ -1141,8 +1178,11 @@ function advanceAnimation(player: SimPlayer, part: "legs" | "body", tickScale: n
   const def = SOLDAT_ANIMATION_DEFS[animation];
   let frame = part === "legs" ? player.legsFrame : player.bodyFrame;
   let frameTick = (part === "legs" ? player.legsFrameTick : player.bodyFrameTick) + tickScale;
-  while (frameTick >= def.speed) {
-    frameTick -= def.speed;
+  const speed = part === "body" && animation === "throwWeapon"
+    ? player.bodyAnimationSpeed ?? def.speed
+    : def.speed;
+  while (frameTick >= speed) {
+    frameTick -= speed;
     frame += 1;
     if (frame > def.frames) {
       frame = def.loop ? 1 : def.frames;
@@ -1360,6 +1400,107 @@ export function spawnProjectile(
   }
 
   return projectiles;
+}
+
+/**
+ * Control.pas:714-735 charged thrown knife. ThrowWeapon runs at speed 2;
+ * frames 1..16 therefore take 30 ticks, while D clamps frames to 8..16.
+ */
+export function spawnThrownKnife(
+  id: number,
+  owner: SimPlayer,
+  knife: WeaponDefinition,
+  throwId: number,
+  chargeTicks: number,
+): SimProjectile {
+  const point15 = soldatVector(
+    owner.firePoint15X ?? owner.retainedPoint15X ?? owner.x,
+    owner.firePoint15Y ?? owner.retainedPoint15Y ?? owner.y - 12,
+  );
+  const point16 = soldatVector(
+    owner.firePoint16X ?? owner.retainedPoint16X ?? owner.x,
+    owner.firePoint16Y ?? owner.retainedPoint16Y ?? owner.y - 10,
+  );
+  const direction = soldatNormalize({
+    x: owner.input.aimX - point15.x,
+    y: owner.input.aimY - point15.y,
+  });
+  const frame = clamp(1 + Math.floor(clamp(chargeTicks, 0, 30) / 2), 1, 16);
+  const charge = clamp(frame, 8, 16) / 16;
+  const speedTick = soldatSingle(knife.speed * 1.5 * charge);
+  const vx = soldatVelocityToWeb(soldatSingle(direction.x * speedTick));
+  const vy = soldatVelocityToWeb(soldatSingle(direction.y * speedTick));
+  return {
+    id,
+    ownerId: owner.id,
+    fireId: (THROWN_KNIFE_IDENTITY_BIT | throwId) >>> 0,
+    pelletIndex: 0,
+    x: point16.x,
+    y: point16.y,
+    previousX: point16.x,
+    previousY: point16.y,
+    vx,
+    vy,
+    ttl: 7,
+    gravityScale: SOLDAT_BULLET_GRAVITY_ACCELERATION / SIM_GRAVITY,
+    radius: 4,
+    damage: speedTick * knife.damage * 0.01,
+    explosionRadius: 0,
+    weaponIndex: knife.index,
+    weaponName: knife.name,
+    bulletStyle: 13,
+    color: "#f8f8f8",
+  };
+}
+
+/** Lightweight authoritative equivalent of the native RifleSkeleton weapon thing. */
+export function stepWeaponPickup(pickup: SimWeaponPickup, map: PmsMap): boolean {
+  pickup.ageTicks += 1;
+  pickup.ttlTicks -= 1;
+  if (pickup.ttlTicks <= 0) return false;
+  const previousX = pickup.x;
+  const previousY = pickup.y;
+  const physics = weaponThingPhysics(pickup.weaponName);
+  pickup.vy += (SOLDAT_GRAVITY_ACCELERATION * physics.gravityFactor) / 60;
+  pickup.x += pickup.vx / 60;
+  pickup.y += pickup.vy / 60;
+  pickup.vx *= physics.damping;
+  pickup.vy *= physics.damping;
+  for (const polygon of map.polygons) {
+    if (!collidesWithPlayer(polygon.type) || !pointNearBounds(pickup.x, pickup.y, polygon, 10)) continue;
+    if (pointInTriangle(pickup, polygon)) {
+      pickup.x = previousX;
+      pickup.y = previousY;
+      pickup.vx *= 0.55;
+      pickup.vy *= -0.28;
+      if (Math.abs(pickup.vy) < 18) pickup.vy = 0;
+      break;
+    }
+  }
+  return true;
+}
+
+function weaponThingPhysics(name: string): { damping: number; gravityFactor: number } {
+  // Things.pas CreateThing weapon branches. The port currently represents the
+  // native two-point RifleSkeleton by its center, but preserves each thing's
+  // source damping and gravity constants.
+  switch (name) {
+    case "USSOCOM": return { damping: 0.994, gravityFactor: 1.05 };
+    case "Desert Eagles": return { damping: 0.996, gravityFactor: 1.09 };
+    case "HK MP5": return { damping: 0.995, gravityFactor: 1.11 };
+    case "Ak-74":
+    case "Steyr AUG": return { damping: 0.994, gravityFactor: 1.16 };
+    case "Spas-12": return { damping: 0.993, gravityFactor: 1.15 };
+    case "Ruger 77": return { damping: 0.993, gravityFactor: 1.13 };
+    case "M79": return { damping: 0.994, gravityFactor: 1.15 };
+    case "Barret M82A1": return { damping: 0.993, gravityFactor: 1.18 };
+    case "FN Minimi": return { damping: 0.993, gravityFactor: 1.2 };
+    case "XM214 Minigun": return { damping: 0.991, gravityFactor: 1.4 };
+    case "Combat Knife":
+    case "Chainsaw":
+    case "M72 LAW": return { damping: 0.994, gravityFactor: 1.15 };
+    default: return { damping: 0.994, gravityFactor: 1.15 };
+  }
 }
 
 /** Same networking seed on the predicting client and authoritative server. */

@@ -1,4 +1,4 @@
-export const GAME_MODES = [
+export const CLASSIC_GAME_MODES = [
   "deathmatch",
   "pointmatch",
   "teammatch",
@@ -7,6 +7,8 @@ export const GAME_MODES = [
   "infiltration",
   "htf",
 ] as const;
+
+export const GAME_MODES = [...CLASSIC_GAME_MODES, "knifeDeathmatch"] as const;
 
 export type GameMode = (typeof GAME_MODES)[number];
 export type TeamId = 0 | 1 | 2 | 3 | 4;
@@ -25,6 +27,7 @@ export const MODE_LABELS: Record<GameMode, string> = {
   rambomatch: "Rambomatch",
   infiltration: "Infiltration",
   htf: "Hold the Flag",
+  knifeDeathmatch: "Knife-Only Deathmatch",
 };
 
 export const TEAM_MODES = new Set<GameMode>([
@@ -89,7 +92,7 @@ export const DEFAULT_ROOM_CONFIG: RoomConfig = {
   name: "General Admission",
   visibility: "public",
   modePolicy: "shuffle",
-  modes: [...GAME_MODES],
+  modes: [...CLASSIC_GAME_MODES],
   mapPolicy: "rotate",
   maps: [],
   scoreLimit: 0,
@@ -110,7 +113,7 @@ export function inferredMapModes(name: string): GameMode[] {
   if (lower.startsWith("ctf_")) return ["ctf"];
   if (lower.startsWith("inf_")) return ["infiltration"];
   if (lower.startsWith("htf_")) return ["htf"];
-  return ["deathmatch", "pointmatch", "teammatch", "rambomatch"];
+  return ["deathmatch", "pointmatch", "teammatch", "rambomatch", "knifeDeathmatch"];
 }
 
 export function defaultScoreLimit(mode: GameMode): number {

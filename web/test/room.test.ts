@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { PROTOCOL_VERSION, type ServerMessage } from "../src/shared/protocol";
-import { createEmptyInput } from "../src/shared/sim";
-import type { SimPlayer } from "../src/shared/sim";
+import { createEmptyInput, spawnThrownKnife } from "../src/shared/sim";
+import type { SimPlayer, SimProjectile, SimWeaponPickup } from "../src/shared/sim";
+import type { PmsMap } from "../src/shared/pms";
 import type { ObjectiveState, RoomConfig } from "../src/shared/gameModes";
 import { GameRoom, type RoomConnection } from "../src/server/room";
 
@@ -115,6 +116,130 @@ describe("capture the flag lifecycle", () => {
     debug.stepRoundAndObjectives();
     expect(debug.teamScores[1]).toBe(1);
     expect(bravoFlag.status).toBe("base");
+  });
+});
+
+describe("knife-only deathmatch and weapon things", () => {
+  test("spawns with a knife, throws exactly once, and retrieves it after native resistance", async () => {
+    const config: RoomConfig = {
+      name: "Knife Test", visibility: "public", modePolicy: "fixed", modes: ["knifeDeathmatch"],
+      mapPolicy: "fixed", maps: ["Arena.pms"], scoreLimit: 30,
+      timeLimitMinutes: 10, maxPlayers: 8,
+    };
+    const room = await GameRoom.create({ id: "knife-test", config });
+    room.addConnection({
+      id: "knife-player", transport: "webtransport",
+      sendReliable: () => undefined, sendUnreliable: () => undefined,
+    });
+    room.handleParsedMessage("knife-player", { type: "hello", protocol: PROTOCOL_VERSION });
+    const debug = room as unknown as {
+      players: Map<string, SimPlayer>;
+      projectiles: Map<number, SimProjectile>;
+      weaponPickups: Map<number, SimWeaponPickup>;
+      map: PmsMap;
+      createWeaponPickup(index: number, x: number, y: number, vx?: number, vy?: number, ammo?: number): void;
+      stepWeaponDropsAndPickups(): void;
+      step(dt: number): void;
+    };
+    await waitFor(() => debug.players.size === 1);
+    const player = debug.players.get("knife-player")!;
+    expect(player.weaponIndex).toBe(player.primaryWeaponIndex!);
+    expect((room.getWeaponDefinitions()[player.weaponIndex]).name).toBe("Combat Knife");
+    expect((room.getWeaponDefinitions()[player.secondaryWeaponIndex!]).name).toBe("Punch");
+    const knife = room.getWeaponDefinitions()[player.weaponIndex];
+    player.retainedPoint15X = player.x;
+    player.retainedPoint15Y = player.y;
+    player.retainedPoint16X = player.x + 7;
+    player.retainedPoint16Y = player.y + 3;
+    player.input.aimX = player.x + 500;
+    player.input.aimY = player.y;
+    const shortThrow = spawnThrownKnife(-1, player, knife, 1, 0);
+    const fullThrow = spawnThrownKnife(-2, player, knife, 2, 30);
+    expect(shortThrow.x).toBe(player.retainedPoint16X);
+    expect(shortThrow.y).toBe(player.retainedPoint16Y);
+    expect(shortThrow.vx).toBe(270);
+    expect(fullThrow.vx).toBe(540);
+    expect(shortThrow.damage).toBe(96.75);
+    expect(fullThrow.damage).toBe(193.5);
+    expect(fullThrow.gravityScale).toBeCloseTo(486 / 1150, 8);
+
+    room.handleParsedMessage(player.id, {
+      type: "input",
+      input: {
+        ...createEmptyInput(), seq: 1, throwId: 1, throwChargeTicks: 30,
+        aimX: player.x + 500, aimY: player.y,
+      },
+    });
+    await waitFor(() => debug.projectiles.size === 1);
+    const thrown = [...debug.projectiles.values()][0];
+    expect(thrown).toMatchObject({ bulletStyle: 13, weaponName: "Combat Knife", pelletIndex: 0 });
+    expect(thrown.fireId >>> 31).toBe(1);
+    expect((room.getWeaponDefinitions()[player.weaponIndex]).name).toBe("Punch");
+
+    room.handleParsedMessage(player.id, {
+      type: "input",
+      input: { ...createEmptyInput(), seq: 2, throwId: 1, throwChargeTicks: 30 },
+    });
+    await Promise.resolve();
+    expect(debug.projectiles.size).toBe(1);
+
+    debug.createWeaponPickup(thrown.weaponIndex, player.x, player.y, 0, 0, 1);
+    const pickup = [...debug.weaponPickups.values()][0];
+    pickup.ageTicks = 29;
+    debug.stepWeaponDropsAndPickups();
+    expect((room.getWeaponDefinitions()[player.weaponIndex]).name).toBe("Punch");
+    pickup.x = player.x;
+    pickup.y = player.y;
+    debug.stepWeaponDropsAndPickups();
+    expect((room.getWeaponDefinitions()[player.weaponIndex]).name).toBe("Combat Knife");
+    expect(debug.weaponPickups.size).toBe(0);
+
+    debug.projectiles.clear();
+    const solid = debug.map.polygons.find((polygon) => ![24, 25].includes(polygon.type))!;
+    const impactX = (solid.vertices[0].x + solid.vertices[1].x + solid.vertices[2].x) / 3;
+    const impactY = (solid.vertices[0].y + solid.vertices[1].y + solid.vertices[2].y) / 3;
+    debug.projectiles.set(999, {
+      ...fullThrow, id: 999, x: impactX, y: impactY, previousX: impactX,
+      previousY: impactY, vx: 0, vy: 0, ttl: 6,
+    });
+    debug.step(1 / 60);
+    expect(debug.projectiles.size).toBe(0);
+    expect([...debug.weaponPickups.values()][0]).toMatchObject({
+      weaponName: "Combat Knife", ammo: 1,
+    });
+  });
+
+  test("drops an ordinary held weapon on native ThrowWeapon frame 19", async () => {
+    const config: RoomConfig = {
+      name: "Drop Test", visibility: "public", modePolicy: "fixed", modes: ["deathmatch"],
+      mapPolicy: "fixed", maps: ["Arena.pms"], scoreLimit: 30,
+      timeLimitMinutes: 10, maxPlayers: 8,
+    };
+    const room = await GameRoom.create({ id: "drop-test", config });
+    room.addConnection({
+      id: "drop-player", transport: "websocket",
+      sendReliable: () => undefined, sendUnreliable: () => undefined,
+    });
+    room.handleParsedMessage("drop-player", { type: "hello", protocol: PROTOCOL_VERSION });
+    const debug = room as unknown as {
+      players: Map<string, SimPlayer>;
+      weaponPickups: Map<number, SimWeaponPickup>;
+      beginWeaponThrow(player: SimPlayer, throwId: number, chargeTicks: number): void;
+      stepWeaponDropsAndPickups(): void;
+    };
+    await waitFor(() => debug.players.size === 1);
+    const player = debug.players.get("drop-player")!;
+    const m79 = room.getWeaponDefinitions().find((weapon) => weapon.name === "M79")!;
+    player.primaryWeaponIndex = m79.index;
+    player.weaponIndex = m79.index;
+    player.ammoByWeapon[m79.index] = 1;
+    debug.beginWeaponThrow(player, 1, 0);
+    for (let tick = 0; tick < 18; tick += 1) debug.stepWeaponDropsAndPickups();
+    expect(debug.weaponPickups.size).toBe(0);
+    expect(player).toMatchObject({ bodyAnimation: "throwWeapon", bodyFrame: 19 });
+    debug.stepWeaponDropsAndPickups();
+    expect([...debug.weaponPickups.values()][0]).toMatchObject({ weaponName: "M79", ammo: 1 });
+    expect(room.getWeaponDefinitions()[player.weaponIndex].name).toBe("Punch");
   });
 });
 

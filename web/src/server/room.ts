@@ -4,6 +4,7 @@ import type {
   ServerGameEvent,
   SnapshotPlayer,
   SnapshotProjectile,
+  SnapshotWeaponPickup,
   TransportName,
 } from "../shared/protocol";
 import { PROTOCOL_VERSION, parseClientMessage } from "../shared/protocol";
@@ -18,13 +19,16 @@ import {
   damagePlayersFromProjectile,
   initializePlayerGostekSkeleton,
   respawnPlayer,
+  spawnThrownKnife,
   reloadProgressForPlayer,
   spawnProjectile,
   stepPlayer,
   stepProjectile,
+  stepWeaponPickup,
   switchWeapon,
   type SimPlayer,
   type SimProjectile,
+  type SimWeaponPickup,
 } from "../shared/sim";
 import {
   DEFAULT_WEAPON_INDEX,
@@ -97,12 +101,16 @@ export class GameRoom {
   private readonly connections = new Map<string, RoomConnection>();
   private readonly players = new Map<string, SimPlayer>();
   private readonly projectiles = new Map<number, SimProjectile>();
+  private readonly weaponPickups = new Map<number, SimWeaponPickup>();
   private readonly helloReceived = new Set<string>();
   private readonly lastInputTick = new Map<string, number>();
   private readonly lastFiredClientId = new Map<string, number>();
+  private readonly lastThrowId = new Map<string, number>();
+  private readonly pendingWeaponDrops = new Map<string, { ticks: number; weaponIndex: number }>();
   private tick = 0;
   private nextEventId = 1;
   private nextProjectileId = 1;
+  private nextPickupId = 1;
   private snapshotAccumulator = 0;
   private clockAccumulator = 0;
   private lastClockAt = 0;
@@ -193,6 +201,8 @@ export class GameRoom {
     this.helloReceived.delete(id);
     this.lastInputTick.delete(id);
     this.lastFiredClientId.delete(id);
+    this.lastThrowId.delete(id);
+    this.pendingWeaponDrops.delete(id);
   }
 
   handleRawMessage(id: string, raw: string | Uint8Array): void {
@@ -236,20 +246,26 @@ export class GameRoom {
         const isFirstHello = !player;
         if (!player) {
           const team = this.assignTeam();
+          const knifeIndex = this.weaponIndex("Combat Knife", DEFAULT_WEAPON_INDEX);
+          const punchIndex = this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX);
+          const primaryIndex = this.mode === "knifeDeathmatch" ? knifeIndex : DEFAULT_WEAPON_INDEX;
           player = createPlayer(
             id,
             `Player ${this.players.size + 1}`,
             colorForTeam(team, COLORS[this.players.size % COLORS.length]),
             this.map,
-            DEFAULT_WEAPON_INDEX,
+            primaryIndex,
             team,
           );
+          player.primaryWeaponIndex = primaryIndex;
+          player.secondaryWeaponIndex = this.mode === "knifeDeathmatch" ? punchIndex : knifeIndex;
           // Air-jet recharge is phased by the global MainTickCounter.
           player.simulationTick = this.tick;
           initializePlayerGostekSkeleton(player, this.gostekAnimations);
           this.players.set(id, player);
           this.lastInputTick.set(id, this.tick);
           this.lastFiredClientId.set(id, 0);
+          this.lastThrowId.set(id, 0);
         }
         this.helloReceived.add(id);
         if (typeof message.name === "string" && message.name.trim()) {
@@ -296,9 +312,15 @@ export class GameRoom {
         if (!this.helloReceived.has(id) || message.input.seq <= player.input.seq) {
           return;
         }
+        const previousInput = player.input;
         const previousWeapon = player.weaponIndex;
-        const switched = switchWeapon(player, message.input.weaponIndex, this.weapons);
-        player.input = message.input;
+        const requestedOwned = message.input.weaponIndex === player.primaryWeaponIndex ||
+          message.input.weaponIndex === player.secondaryWeaponIndex;
+        const requestedWeapon = requestedOwned && !this.pendingWeaponDrops.has(id)
+          ? message.input.weaponIndex
+          : player.weaponIndex;
+        const switched = switchWeapon(player, requestedWeapon, this.weapons);
+        player.input = { ...message.input, weaponIndex: requestedWeapon };
         this.lastInputTick.set(id, this.tick);
         if (switched) {
           const weapon = weaponByIndex(this.weapons, player.weaponIndex);
@@ -311,6 +333,16 @@ export class GameRoom {
             weaponName: weapon.name,
             sound: weaponSwitchSound(previousWeapon, player.weaponIndex),
           });
+        }
+        if (player.input.throwWeapon && !previousInput.throwWeapon && weaponByIndex(this.weapons, player.weaponIndex).name === "Combat Knife") {
+          player.bodyAnimation = "throwWeapon";
+          player.bodyFrame = 1;
+          player.bodyFrameTick = 0;
+        }
+        const lastThrowId = this.lastThrowId.get(id) ?? 0;
+        if (player.input.throwId > lastThrowId) {
+          this.lastThrowId.set(id, player.input.throwId);
+          this.beginWeaponThrow(player, player.input.throwId, player.input.throwChargeTicks);
         }
         break;
       }
@@ -330,9 +362,11 @@ export class GameRoom {
           break;
         }
         this.dropObjectiveForPlayer(id);
+        this.dropHeldWeapon(player);
         player.team = message.team;
         player.color = colorForTeam(message.team, player.color);
         respawnPlayer(player, this.map, message.team);
+        this.resetPlayerWeapons(player);
         initializePlayerGostekSkeleton(player, this.gostekAnimations);
         break;
       }
@@ -343,8 +377,11 @@ export class GameRoom {
     this.map = await loadMap(mapName);
     this.mapName = mapName;
     this.projectiles.clear();
+    this.weaponPickups.clear();
+    this.pendingWeaponDrops.clear();
     for (const player of this.players.values()) {
       respawnPlayer(player, this.map);
+      this.resetPlayerWeapons(player);
       initializePlayerGostekSkeleton(player, this.gostekAnimations);
     }
     this.broadcast({
@@ -371,6 +408,132 @@ export class GameRoom {
       if (player.team === TEAM_BRAVO) bravo += 1;
     }
     return alpha <= bravo ? TEAM_ALPHA : TEAM_BRAVO;
+  }
+
+  private weaponIndex(name: string, fallback: number): number {
+    return this.weapons.find((weapon) => weapon.name === name)?.index ?? fallback;
+  }
+
+  private resetPlayerWeapons(player: SimPlayer): void {
+    const knife = this.weaponIndex("Combat Knife", DEFAULT_WEAPON_INDEX);
+    const punch = this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX);
+    const primary = this.mode === "knifeDeathmatch" ? knife : DEFAULT_WEAPON_INDEX;
+    player.primaryWeaponIndex = primary;
+    player.secondaryWeaponIndex = this.mode === "knifeDeathmatch" ? punch : knife;
+    player.weaponIndex = primary;
+    player.ammoByWeapon[primary] = weaponByIndex(this.weapons, primary).ammo;
+    player.ammoByWeapon[knife] = weaponByIndex(this.weapons, knife).ammo;
+    player.ammoByWeapon[punch] = weaponByIndex(this.weapons, punch).ammo;
+  }
+
+  private beginWeaponThrow(player: SimPlayer, throwId: number, chargeTicks: number): void {
+    if (player.health <= 0 || this.pendingWeaponDrops.has(player.id)) return;
+    const weapon = weaponByIndex(this.weapons, player.weaponIndex);
+    if (weapon.name === "Punch" || weapon.name === "Rambo Bow" || weapon.name === "Flamed Arrows") return;
+    player.bodyAnimation = "throwWeapon";
+    player.bodyFrame = 1;
+    player.bodyFrameTick = 0;
+    player.bodyAnimationSpeed = weapon.name === "Combat Knife" ? 2 : 1;
+    if (weapon.name === "Combat Knife") {
+      const projectile = spawnThrownKnife(this.nextProjectileId++, player, weapon, throwId, chargeTicks);
+      this.projectiles.set(projectile.id, projectile);
+      this.replaceCurrentWeapon(player, this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX));
+      player.bodyAnimation = "stand";
+      player.bodyFrame = 1;
+      player.bodyFrameTick = 0;
+      player.bodyAnimationSpeed = undefined;
+      this.broadcastEvent({
+        kind: "weaponDrop", x: projectile.x, y: projectile.y, playerId: player.id,
+        weaponIndex: weapon.index, weaponName: weapon.name, bulletStyle: 13, sound: "throwgun.wav",
+      });
+      return;
+    }
+    this.pendingWeaponDrops.set(player.id, { ticks: 19, weaponIndex: weapon.index });
+  }
+
+  private replaceCurrentWeapon(player: SimPlayer, replacement: number): void {
+    if (player.weaponIndex === player.secondaryWeaponIndex) player.secondaryWeaponIndex = replacement;
+    else player.primaryWeaponIndex = replacement;
+    player.weaponIndex = replacement;
+    player.reloadTimer = 0;
+    player.reloadDuration = 0;
+    player.reloadWeaponIndex = undefined;
+    player.reloadAmmo = 0;
+  }
+
+  private createWeaponPickup(
+    weaponIndex: number,
+    x: number,
+    y: number,
+    vx = 0,
+    vy = 0,
+    ammo = weaponByIndex(this.weapons, weaponIndex).ammo,
+  ): void {
+    const weapon = weaponByIndex(this.weapons, weaponIndex);
+    if (weapon.name === "Punch" || weapon.name === "Rambo Bow" || weapon.name === "Flamed Arrows") return;
+    const pickup: SimWeaponPickup = {
+      id: this.nextPickupId++, weaponIndex, weaponName: weapon.name, ammo,
+      x, y, vx, vy, ageTicks: 0, ttlTicks: 20 * 60,
+    };
+    this.weaponPickups.set(pickup.id, pickup);
+  }
+
+  private dropHeldWeapon(player: SimPlayer, vx = player.vx, vy = player.vy): void {
+    const weapon = weaponByIndex(this.weapons, player.weaponIndex);
+    if (weapon.name === "Punch") return;
+    const x = player.retainedPoint16X ?? player.x;
+    const y = player.retainedPoint16Y ?? player.y - 10;
+    const ammo = player.ammoByWeapon[weapon.index] ?? weapon.ammo;
+    this.createWeaponPickup(weapon.index, x, y, vx, vy, ammo);
+    this.replaceCurrentWeapon(player, this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX));
+    this.broadcastEvent({
+      kind: "weaponDrop", x, y, playerId: player.id, weaponIndex: weapon.index,
+      weaponName: weapon.name, sound: "throwgun.wav",
+    });
+  }
+
+  private stepWeaponDropsAndPickups(): void {
+    for (const [playerId, pending] of this.pendingWeaponDrops) {
+      pending.ticks -= 1;
+      const player = this.players.get(playerId);
+      if (!player || player.health <= 0) {
+        this.pendingWeaponDrops.delete(playerId);
+        continue;
+      }
+      if (pending.ticks <= 0) {
+        if (player.weaponIndex === pending.weaponIndex) this.dropHeldWeapon(player);
+        this.pendingWeaponDrops.delete(playerId);
+        player.bodyAnimation = "stand";
+        player.bodyFrame = 1;
+        player.bodyFrameTick = 0;
+        player.bodyAnimationSpeed = undefined;
+      } else {
+        player.bodyAnimation = "throwWeapon";
+        player.bodyFrame = 20 - pending.ticks;
+        player.bodyFrameTick = 0;
+        player.bodyAnimationSpeed = 1;
+      }
+    }
+    const punch = this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX);
+    for (const pickup of [...this.weaponPickups.values()]) {
+      if (!stepWeaponPickup(pickup, this.map)) {
+        this.weaponPickups.delete(pickup.id);
+        continue;
+      }
+      if (pickup.ageTicks <= 30) continue;
+      const player = [...this.players.values()].find((candidate) =>
+        candidate.health > 0 && candidate.weaponIndex === punch &&
+        Math.hypot(candidate.x - pickup.x, candidate.y - pickup.y) <= candidate.radius + 15,
+      );
+      if (!player) continue;
+      this.replaceCurrentWeapon(player, pickup.weaponIndex);
+      player.ammoByWeapon[pickup.weaponIndex] = pickup.ammo;
+      this.weaponPickups.delete(pickup.id);
+      this.broadcastEvent({
+        kind: "weaponPickup", x: pickup.x, y: pickup.y, playerId: player.id,
+        weaponIndex: pickup.weaponIndex, weaponName: pickup.weaponName, sound: "takegun.wav",
+      });
+    }
   }
 
   private roundState(): RoundState {
@@ -591,9 +754,12 @@ export class GameRoom {
     if (nextMap && nextMap !== this.mapName) await this.changeMap(nextMap);
     else {
       this.projectiles.clear();
+      this.weaponPickups.clear();
+      this.pendingWeaponDrops.clear();
       this.resetObjectives();
       for (const player of this.players.values()) {
         respawnPlayer(player, this.map);
+        this.resetPlayerWeapons(player);
         initializePlayerGostekSkeleton(player, this.gostekAnimations);
       }
     }
@@ -620,6 +786,7 @@ export class GameRoom {
         // death; they must not leak into the next life.
         this.lastFiredClientId.set(player.id, player.input.fireId);
         if (advanceRespawnCounter(player, this.map)) {
+          this.resetPlayerWeapons(player);
           initializePlayerGostekSkeleton(player, this.gostekAnimations);
           this.broadcastEvent({
             kind: "spawn",
@@ -723,6 +890,7 @@ export class GameRoom {
       player.wasFiring = controlsEnabled && player.input.fire;
     }
 
+    this.stepWeaponDropsAndPickups();
     this.stepRoundAndObjectives();
 
     for (const projectile of [...this.projectiles.values()]) {
@@ -735,10 +903,24 @@ export class GameRoom {
         (target) => !owner || !isTeamMode(this.mode) || owner.team !== target.team,
       );
       if (!alive || hit) {
+        if (projectile.bulletStyle === 13 && (hit || projectile.ttl > 0)) {
+          this.createWeaponPickup(
+            this.weaponIndex("Combat Knife", projectile.weaponIndex),
+            projectile.x,
+            projectile.y,
+            projectile.vx / 60,
+            projectile.vy / 60,
+            1,
+          );
+        }
         if (hit) {
-          if (owner && hit.killed) {
+          const victim = this.players.get(hit.playerId);
+          if (hit.killed && victim) {
+            this.dropHeldWeapon(victim, projectile.vx / 12, projectile.vy / 12);
             this.dropObjectiveForPlayer(hit.playerId);
-            this.scoreKill(owner, this.players.get(hit.playerId));
+          }
+          if (owner && hit.killed) {
+            this.scoreKill(owner, victim);
           }
           this.broadcastEvent({
             kind: hit.killed ? "death" : "hit",
@@ -780,6 +962,7 @@ export class GameRoom {
       serverTime: Date.now(),
       players: [...this.players.values()].map(snapshotPlayer),
       projectiles: [...this.projectiles.values()].map(snapshotProjectile),
+      pickups: [...this.weaponPickups.values()].map(snapshotWeaponPickup),
       round: this.roundState(),
     };
   }
@@ -865,6 +1048,8 @@ function snapshotPlayer(player: SimPlayer): SnapshotPlayer {
     wasRunningLeft: player.wasRunningLeft,
     proneDirection: player.proneDirection,
     weaponIndex: player.weaponIndex,
+    primaryWeaponIndex: player.primaryWeaponIndex ?? player.weaponIndex,
+    secondaryWeaponIndex: player.secondaryWeaponIndex ?? player.weaponIndex,
     weaponName: weapon.name,
     ammoInClip: ammoInClip(player, weapon),
     reloading: player.reloadTimer > 0,
@@ -881,6 +1066,20 @@ function snapshotPlayer(player: SimPlayer): SnapshotPlayer {
     retainedPoint15Y: player.retainedPoint15Y ?? player.y,
     retainedPoint16X: player.retainedPoint16X ?? player.x,
     retainedPoint16Y: player.retainedPoint16Y ?? player.y,
+  };
+}
+
+function snapshotWeaponPickup(pickup: SimWeaponPickup): SnapshotWeaponPickup {
+  return {
+    id: pickup.id,
+    weaponIndex: pickup.weaponIndex,
+    weaponName: pickup.weaponName,
+    ammo: pickup.ammo,
+    x: round(pickup.x),
+    y: round(pickup.y),
+    vx: round(pickup.vx),
+    vy: round(pickup.vy),
+    ageTicks: pickup.ageTicks,
   };
 }
 

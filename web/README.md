@@ -82,6 +82,9 @@ Useful narrower checks are `bun run test` and `bun run typecheck`.
   authoritative server and snapshot codec. The client merges by identity,
   renders exactly one projectile, and decays trajectory error over 60 ms;
   dropped input datagrams cannot create an unacknowledged duplicate shot.
+- Completed F actions carry a separate cumulative `throwId`. A locally
+  predicted knife and its authoritative replacement share that identity, so a
+  correction claims the existing visual instead of drawing a second knife.
 - Retained Gostek weapon anchors travel in snapshots, so held weapons, the
   source `Skeleton.Pos[15]` bullet origin, and local fire prediction keep the
   same pre-`DoAnimation` phase across reconciliation.
@@ -93,6 +96,10 @@ Useful narrower checks are `bun run test` and `bun run typecheck`.
   Teammatch, Capture the Flag, Rambomatch, Infiltration, and Hold the Flag.
   Team/objective state travels in the compact snapshot codec, including flag
   carry/drop/return/capture state and round scores.
+- Room creation also offers Knife-Only Deathmatch. Players spawn with Combat
+  Knife and Punch, Q swaps owned slots, F charges/releases the knife or drops
+  another held weapon, deaths drop weapons, and unarmed players can recover
+  world pickups after the native 30-tick resistance window.
 
 ## Parity status
 
@@ -103,6 +110,9 @@ PNG scenery override resolution, and core 20-point POA Gostek composition.
 It also includes the stationary-slope anti-slide branch, collision-resolved
 between-tick player rendering, primary held-weapon pivots, and the standard
 native Fire-origin/creation-tick/render-lead path.
+Combat Knife throwing now follows the source ThrowWeapon frames, charge clamp,
+point-16 origin, thrown-knife speed/damage, seven-second lifetime, and
+weapon-thing recovery lifecycle.
 
 This is not yet the complete Soldat engine. The audit deliberately calls out
 remaining work instead of hiding it behind plausible approximations: remaining

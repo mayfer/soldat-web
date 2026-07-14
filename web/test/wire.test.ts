@@ -21,6 +21,9 @@ describe("WebTransport wire protocol", () => {
         input: {
           seq: 1,
           fireId: 0,
+          throwId: 0,
+          throwChargeTicks: 0,
+          throwWeapon: false,
           left: false,
           right: true,
           up: false,
@@ -48,6 +51,7 @@ describe("WebTransport wire protocol", () => {
         serverTime: 1,
         players: [],
         projectiles: [],
+        pickups: [],
         round: {
           mode: "deathmatch",
           modeLabel: "Deathmatch", round: 1, phase: "playing", ticksRemaining: 60,

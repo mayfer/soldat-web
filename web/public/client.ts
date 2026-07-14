@@ -50,6 +50,7 @@ import type {
   ServerMessage,
   SnapshotPlayer,
   SnapshotProjectile,
+  SnapshotWeaponPickup,
   WebTransportConfigResponse,
   WeaponListResponse,
   RoomCreateResponse,
@@ -90,6 +91,7 @@ import {
   jetFuelLimitForMap,
   reloadProgressForPlayer,
   spawnProjectile,
+  spawnThrownKnife,
   startReload,
   stepPlayer,
   stepProjectile,
@@ -146,6 +148,8 @@ const PRELOADED_DRAWABLE_PATHS = [
   "/assets/shared/weapons-gfx/m79-fire.png",
   "/assets/shared/weapons-gfx/frag-grenade.png",
   "/assets/shared/weapons-gfx/missile.png",
+  "/assets/shared/weapons-gfx/knife.png",
+  "/assets/shared/weapons-gfx/knife2.png",
   "/assets/shared/sparks-gfx/blood.png",
   "/assets/shared/sparks-gfx/lilblood.png",
   "/assets/shared/sparks-gfx/splat.png",
@@ -163,6 +167,8 @@ const PRELOADED_SOUND_FILES = [
   "dist-grenade.wav",
   "clustergrenade.wav",
   "cluster-explosion.wav",
+  "throwgun.wav",
+  "takegun.wav",
 ];
 
 const canvasElement = document.querySelector<HTMLCanvasElement>("#game");
@@ -275,6 +281,7 @@ const projection = {
 const snapshots = {
   players: [] as SnapshotPlayer[],
   projectiles: [] as SnapshotProjectile[],
+  pickups: [] as SnapshotWeaponPickup[],
 };
 const snapshotHistory: SnapshotFrame[] = [];
 const visualEffects: VisualEffect[] = [];
@@ -306,6 +313,7 @@ let fpsFrames = 0;
 let nextLocalProjectileId = -1;
 const lastJetTrailByPlayer = new Map<string, number>();
 const lastFootDustByPlayer = new Map<string, number>();
+const projectileFirstSeenAt = new Map<number, number>();
 let serverClockOffsetMs = 0;
 let latestSnapshotTick = -1;
 let configPanelOpen = false;
@@ -318,6 +326,11 @@ let pendingInputs: InputState[] = [];
 let localVisualCorrection: VisualCorrection = { x: 0, y: 0 };
 let lastLocalPredictionAt = 0;
 let localRenderedPosition: Vec2 | undefined;
+let throwHeldLastTick = false;
+let throwConsumedForHold = false;
+let knifeChargeTicks = 0;
+let pendingThrowCommandSeq = -1;
+let lastPredictedThrowId = 0;
 
 nameInput.value = playerName;
 
@@ -550,6 +563,10 @@ function bindEvents(): void {
       selectWeapon(numericWeapon);
       event.preventDefault();
     }
+    if (event.code === "KeyQ" && !event.repeat) {
+      switchOwnedWeapon();
+      event.preventDefault();
+    }
     if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.code)) {
       event.preventDefault();
     }
@@ -584,8 +601,7 @@ function bindEvents(): void {
     if (weapons.length === 0) {
       return;
     }
-    const direction = event.deltaY > 0 ? 1 : -1;
-    selectWeapon((selectedWeaponIndex + direction + weapons.length) % weapons.length);
+    switchOwnedWeapon();
     event.preventDefault();
   });
   mapSelect.disabled = true;
@@ -671,9 +687,11 @@ function sendInput(): void {
   updateMouseWorld();
   input.seq += 1;
   updateInputFromControls();
+  processThrowControlTick();
   const sample = { ...input };
   predictLocalPlayer(sample);
   predictLocalFire();
+  predictLocalThrow(sample);
   // fireId is cumulative, so a newer datagram superseding the firing packet
   // still tells the server which predicted shot it must acknowledge.
   sample.fireId = input.fireId;
@@ -696,9 +714,47 @@ function updateInputFromControls(): void {
   input.prone = keys.has("KeyX");
   input.jet = keys.has("ShiftLeft") || keys.has("ShiftRight") || mouse.rightDown;
   input.fire = mouse.down;
+  input.throwWeapon = keys.has("KeyF");
   input.weaponIndex = selectedWeaponIndex;
   input.aimX = mouse.worldX;
   input.aimY = mouse.worldY;
+}
+
+function processThrowControlTick(): void {
+  const held = input.throwWeapon;
+  const weapon = weapons[selectedWeaponIndex];
+  if (held && !throwHeldLastTick) {
+    throwConsumedForHold = false;
+    knifeChargeTicks = 0;
+    if (weapon?.name !== "Combat Knife") {
+      completeThrowCommand(0);
+    } else if (localPredicted) {
+      localPredicted.bodyAnimation = "throwWeapon";
+      localPredicted.bodyFrame = 1;
+      localPredicted.bodyFrameTick = 0;
+      localPredicted.bodyAnimationSpeed = 2;
+    }
+  }
+  if (held && weapon?.name === "Combat Knife" && !throwConsumedForHold) {
+    knifeChargeTicks = Math.min(30, knifeChargeTicks + 1);
+    if (knifeChargeTicks >= 30) completeThrowCommand(knifeChargeTicks);
+  }
+  if (!held && throwHeldLastTick && !throwConsumedForHold && weapon?.name === "Combat Knife") {
+    completeThrowCommand(knifeChargeTicks);
+  }
+  if (!held) {
+    throwConsumedForHold = false;
+    knifeChargeTicks = 0;
+  }
+  throwHeldLastTick = held;
+}
+
+function completeThrowCommand(chargeTicks: number): void {
+  if (throwConsumedForHold) return;
+  input.throwId += 1;
+  input.throwChargeTicks = clamp(Math.round(chargeTicks), 0, 30);
+  pendingThrowCommandSeq = input.seq;
+  throwConsumedForHold = true;
 }
 
 function handleServerMessage(message: ServerMessage): void {
@@ -706,7 +762,15 @@ function handleServerMessage(message: ServerMessage): void {
     case "welcome":
       localId = message.id;
       input.fireId = 0;
+      input.throwId = 0;
+      input.throwChargeTicks = 0;
+      throwHeldLastTick = false;
+      throwConsumedForHold = false;
+      knifeChargeTicks = 0;
+      pendingThrowCommandSeq = -1;
+      lastPredictedThrowId = 0;
       localProjectileEffects.length = 0;
+      projectileFirstSeenAt.clear();
       localPredicted = undefined;
       pendingInputs = [];
       resetLocalPredictionRendering();
@@ -736,6 +800,7 @@ function handleServerMessage(message: ServerMessage): void {
       latestSnapshotTick = message.tick;
       snapshots.players = message.players;
       snapshots.projectiles = message.projectiles;
+      snapshots.pickups = message.pickups;
       roundState = message.round;
       const localTeam = message.players.find((player) => player.id === localId)?.team;
       if (localTeam) teamSelect.value = String(localTeam);
@@ -758,6 +823,7 @@ function handleServerMessage(message: ServerMessage): void {
         snapshotHistory.shift();
       }
       reconcileLocalPlayer(message.players.find((player) => player.id === localId));
+      updateOwnedWeaponUi(message.players.find((player) => player.id === localId));
       playersLabel.textContent = String(message.players.length);
       break;
     case "event":
@@ -962,6 +1028,7 @@ function draw(now = 0): void {
   drawStaticMapLayer(map, 0, viewBounds);
   drawShells(viewBounds);
   drawProjectiles(projectiles, viewBounds);
+  drawWeaponPickups(snapshots.pickups, viewBounds);
   drawObjectives(viewBounds);
   drawJetTrails(viewBounds);
   drawPlayers(players, viewBounds);
@@ -992,6 +1059,27 @@ function drawObjectives(viewBounds: Bounds): void {
     context.closePath();
     context.fill();
     context.stroke();
+    context.restore();
+  }
+}
+
+function drawWeaponPickups(pickups: SnapshotWeaponPickup[], viewBounds: Bounds): void {
+  for (const pickup of pickups) {
+    if (!pointInBounds(pickup.x, pickup.y, viewBounds, 48)) continue;
+    const sprite = weaponSprite(pickup.weaponName);
+    context.save();
+    context.translate(pickup.x, pickup.y);
+    const moving = Math.hypot(pickup.vx, pickup.vy) > 0.1;
+    context.rotate(moving ? Math.atan2(pickup.vy, pickup.vx) : pickup.ageTicks * 0.045);
+    if (sprite) {
+      const scale = pickup.weaponName === "Combat Knife" ? 0.33 : 0.27;
+      const width = drawableWidth(sprite) * scale;
+      const height = drawableHeight(sprite) * scale;
+      context.drawImage(sprite, -width / 2, -height / 2, width, height);
+    } else {
+      context.fillStyle = "#d8c58d";
+      context.fillRect(-8, -3, 16, 6);
+    }
     context.restore();
   }
 }
@@ -1645,8 +1733,11 @@ function drawProjectiles(projectiles: RenderProjectile[], viewBounds: Bounds): v
     if (sprite) {
       context.save();
       context.translate(geometry.headX, geometry.headY);
-      context.rotate(geometry.angle);
-      const scale = projectile.bulletStyle === 4 || projectile.bulletStyle === 12 ? 0.34 : 0.22;
+      const thrownKnifeRotation = ((420 - projectileVisualAgeTicks(projectile)) / Math.PI) *
+        (projectile.x >= projectile.previousX ? 1 : -1);
+      context.rotate(projectile.bulletStyle === 13 ? thrownKnifeRotation : geometry.angle);
+      const scale = projectile.bulletStyle === 13 ? 0.33
+        : projectile.bulletStyle === 4 || projectile.bulletStyle === 12 ? 0.34 : 0.22;
       const width = drawableWidth(sprite) * scale;
       const height = drawableHeight(sprite) * scale;
       // Native velocity-led sprites are anchored at the leading tip. Their
@@ -1701,8 +1792,19 @@ function drawProjectileTrail(
   context.restore();
 }
 
+function projectileVisualAgeTicks(projectile: RenderProjectile): number {
+  if (projectile.ageTicks !== undefined) return projectile.ageTicks;
+  const now = performance.now();
+  if (projectileFirstSeenAt.size > 2048) projectileFirstSeenAt.clear();
+  const firstSeen = projectileFirstSeenAt.get(projectile.id) ?? now;
+  projectileFirstSeenAt.set(projectile.id, firstSeen);
+  return (now - firstSeen) / (SOLDAT_TICK_SECONDS * 1000);
+}
+
 function projectileTrailLength(projectile: SnapshotProjectile, speedLine: number): number {
   switch (projectile.bulletStyle) {
+    case 13:
+      return 0;
     case 2:
       return clamp(speedLine * 2.4, 18, 56);
     case 3:
@@ -1938,7 +2040,10 @@ function reconcileAuthoritativeProjectiles(
       );
       effect.correctionAt = now;
     }
-    return applyProjectileVisualCorrection(projectile, effect.correction);
+    return {
+      ...applyProjectileVisualCorrection(projectile, effect.correction),
+      ageTicks: 1 + (now - effect.bornAt) / (SOLDAT_TICK_SECONDS * 1000),
+    };
   });
 
   for (let index = localProjectileEffects.length - 1; index >= 0; index -= 1) {
@@ -2075,6 +2180,9 @@ function reconcileLocalPlayer(snapshot: SnapshotPlayer | undefined): void {
     resetLocalPredictionRendering();
   }
   localPredicted = authoritative;
+  if (pendingThrowCommandSeq >= 0 && snapshot.inputSeq >= pendingThrowCommandSeq) {
+    pendingThrowCommandSeq = -1;
+  }
   if (lastLocalPredictionAt === 0) {
     lastLocalPredictionAt = performance.now();
   }
@@ -2146,6 +2254,49 @@ function predictLocalFire(): void {
   addShellForPlayer(player, weapon.bulletStyle, player.x, player.y, weapon.name);
   spawnLocalProjectileEffects(weapon, fireId);
   recordPredictedLocalEvent("fire", weapon.index);
+}
+
+function predictLocalThrow(sample: InputState): void {
+  if (!localPredicted || !map || sample.throwId <= lastPredictedThrowId) return;
+  lastPredictedThrowId = sample.throwId;
+  const weapon = weapons[localPredicted.weaponIndex];
+  if (!weapon || localPredicted.health <= 0 || weapon.name !== "Combat Knife") return;
+
+  const projectile = spawnThrownKnife(
+    nextLocalProjectileId--,
+    { ...localPredicted, input: { ...sample }, ammoByWeapon: { ...localPredicted.ammoByWeapon } },
+    weapon,
+    sample.throwId,
+    sample.throwChargeTicks,
+  );
+  if (stepProjectile(projectile, map, SOLDAT_TICK_SECONDS)) {
+    const visualDeltaX = (localRenderedPosition?.x ?? localPredicted.x) - localPredicted.x;
+    const visualDeltaY = (localRenderedPosition?.y ?? localPredicted.y) - localPredicted.y;
+    projectile.x += visualDeltaX;
+    projectile.y += visualDeltaY;
+    projectile.previousX += visualDeltaX;
+    projectile.previousY += visualDeltaY;
+    localProjectileEffects.push({
+      ...projectile,
+      bornAt: performance.now(),
+      visualTtl: 0.55,
+      correction: { x: 0, y: 0, previousX: 0, previousY: 0 },
+      correctionAt: performance.now(),
+    });
+  }
+  const punchIndex = weapons.find((candidate) => candidate.name === "Punch")?.index;
+  if (punchIndex === undefined) return;
+  if (localPredicted.weaponIndex === localPredicted.secondaryWeaponIndex) {
+    localPredicted.secondaryWeaponIndex = punchIndex;
+  } else {
+    localPredicted.primaryWeaponIndex = punchIndex;
+  }
+  localPredicted.weaponIndex = punchIndex;
+  localPredicted.reloadTimer = 0;
+  selectedWeaponIndex = punchIndex;
+  input.weaponIndex = punchIndex;
+  weaponSelect.value = String(punchIndex);
+  audio.play("throwgun.wav", 1);
 }
 
 function spawnLocalProjectileEffects(weapon: WeaponDefinition, fireId: number): void {
@@ -2289,6 +2440,8 @@ function simPlayerFromSnapshot(snapshot: SnapshotPlayer): SimPlayer {
     wasFiring: input.fire,
     fireCooldown: 0,
     weaponIndex: snapshot.weaponIndex,
+    primaryWeaponIndex: snapshot.primaryWeaponIndex,
+    secondaryWeaponIndex: snapshot.secondaryWeaponIndex,
     ammoByWeapon: { [snapshot.weaponIndex]: snapshot.ammoInClip },
     reloadTimer: snapshot.reloading ? reloadDuration * (1 - snapshot.reloadProgress) : 0,
     reloadDuration,
@@ -2359,6 +2512,8 @@ function snapshotFromLocalPlayer(
     wasRunningLeft: player.wasRunningLeft,
     proneDirection: player.proneDirection,
     weaponIndex: player.weaponIndex,
+    primaryWeaponIndex: player.primaryWeaponIndex ?? fallback?.primaryWeaponIndex ?? player.weaponIndex,
+    secondaryWeaponIndex: player.secondaryWeaponIndex ?? fallback?.secondaryWeaponIndex ?? player.weaponIndex,
     weaponName: weapon?.name ?? fallback?.weaponName ?? "Weapon",
     ammoInClip: predictedAmmo,
     reloading: player.reloadTimer > 0 || (fallback?.reloading ?? false),
@@ -2383,6 +2538,14 @@ function selectWeapon(index: number): void {
   if (index < 0 || index >= weapons.length) {
     return;
   }
+  if (
+    localPredicted &&
+    index !== localPredicted.primaryWeaponIndex &&
+    index !== localPredicted.secondaryWeaponIndex
+  ) {
+    weaponSelect.value = String(selectedWeaponIndex);
+    return;
+  }
   const previousWeaponIndex = selectedWeaponIndex;
   selectedWeaponIndex = index;
   input.weaponIndex = index;
@@ -2395,6 +2558,26 @@ function selectWeapon(index: number): void {
   if (previousWeaponIndex !== index) {
     audio.play("changeweapon.wav", 1);
     recordPredictedLocalEvent("weaponSwitch", index);
+  }
+}
+
+function switchOwnedWeapon(): void {
+  if (!localPredicted) return;
+  const primary = localPredicted.primaryWeaponIndex ?? localPredicted.weaponIndex;
+  const secondary = localPredicted.secondaryWeaponIndex ?? localPredicted.weaponIndex;
+  selectWeapon(localPredicted.weaponIndex === primary ? secondary : primary);
+}
+
+function updateOwnedWeaponUi(snapshot: SnapshotPlayer | undefined): void {
+  if (!snapshot) return;
+  const owned = new Set([snapshot.primaryWeaponIndex, snapshot.secondaryWeaponIndex]);
+  for (const option of [...weaponSelect.options]) {
+    option.disabled = !owned.has(Number(option.value));
+  }
+  if (pendingThrowCommandSeq < 0) {
+    selectedWeaponIndex = snapshot.weaponIndex;
+    input.weaponIndex = snapshot.weaponIndex;
+    weaponSelect.value = String(snapshot.weaponIndex);
   }
 }
 
@@ -2747,6 +2930,8 @@ function projectileSpriteFile(projectile: SnapshotProjectile): string {
       return "arrow.png";
     case 12:
       return "missile.png";
+    case 13:
+      return projectile.x >= projectile.previousX ? "knife.png" : "knife2.png";
     default:
       return "bullet.png";
   }

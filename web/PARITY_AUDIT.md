@@ -14,6 +14,9 @@ transport policy with source-traced implementations and tests. Primary weapon
 attachment and the standard Fire-origin path are now source-traced as well. A
 multi-room lobby and the seven classic game styles are now functional, with
 the objective/scoring constants below traced to the same source baseline.
+The weapon lifecycle now also includes Q slot switching, F gun drops, charged
+Combat Knife throws, death drops, recoverable weapon things, and a dedicated
+Knife-Only Deathmatch room mode.
 
 It is still not the complete Soldat engine. The largest remaining fidelity
 gaps are textured vertex terrain, special/team collision state, the complete
@@ -113,7 +116,7 @@ in native order with source pivots, flex, flips, `y+1`, and
 
 The full native table has 134 definitions and 44 animations. Remaining work is
 clips and secondary equipment, grenades, complete bow states, jet feet, wounds,
-vest/team variants, hair/headgear/chains/cigar, color channels, 30 currently
+vest/team variants, hair/headgear/chains/cigar, color channels, 29 currently
 unrepresented body animations, and retained corpse/half-dead constraint
 simulation.
 
@@ -135,9 +138,10 @@ Chainsaw preserve their 3×/2× velocity origin offsets, `CreatePart` starts
 native creation tick before first display. Native velocity-led projectile
 styles render at `BulletPos + BulletVel`, with their bitmap anchored at the
 leading tip and the first two tick bitmaps suppressed (`Bullets.pas:743-835`).
-Snapshot codec v5 carries retained anchors plus stable `fireId`/pellet
-identities, so prediction reconciliation never reconstructs weapon phase or
-guesses projectile identity from spatial proximity.
+Snapshot codec v7 carries retained anchors, authoritative weapon slots and
+world pickups, plus stable `fireId`/pellet identities, so prediction
+reconciliation never reconstructs weapon phase or guesses projectile identity
+from spatial proximity.
 
 Locally predicted and authoritative projectiles are one visual entity. A
 cumulative fire counter survives superseded WebTransport input datagrams, the
@@ -146,6 +150,32 @@ seed on prediction and authority. On acknowledgement, the authoritative state
 is placed under the exact last predicted visual and positional/velocity error
 decays with a 60 ms half-life. This is presentation-only; hits and map
 collisions remain server authoritative.
+
+### Implemented subset: weapon slots, drops, and Combat Knife
+
+Q follows `TAction.ChangeWeapon`; only the authoritative primary/secondary
+slots can be selected. F follows `TAction.DropWeapon`. Ordinary weapons use
+the `ThrowWeapon` POA and drop at frame 19, while Combat Knife runs that POA at
+speed 2 and releases when F is lifted or frame 16 is reached
+(`Control.pas:645-739`). The source charge factor
+`clamp(frame, 8, 16) / 16` produces the original 50–100% throw, starts at
+`Skeleton.Pos[16]`, and uses `Guns[THROWNKNIFE].Speed * 1.5 * charge` with the
+source velocity-dependent hit multiplier.
+
+Thrown knives use bullet style 13, the seven-second bullet timeout, native
+gravity scale, and the source spinning knife/knife2 bitmaps. Map or player
+impact converts the projectile into a Combat Knife weapon thing. Held weapons
+also become things on F/drop or death. Things last `GUNRESISTTIME` (20 seconds)
+and cannot be recovered during their first 30 ticks; pickup requires the
+current weapon to be Punch/NOWEAPON (`Things.pas:1668-1676,1897-1936`). These
+entities and both weapon slots travel in the compact snapshot datagram.
+
+Throw commands use a cumulative `throwId` distinct from firearm `fireId`. The
+predicted and authoritative thrown knife share a reserved identity bit and the
+normal projectile error decay, so superseded input datagrams cannot erase a
+throw or leave duplicate client/server knives. Knife-Only Deathmatch enforces
+Combat Knife + Punch spawn loadouts, clears old weapon things at round/map
+boundaries, and otherwise uses Deathmatch scoring.
 
 Spread, recoil/bink, special fire restrictions, dual-Eagle placement, exact
 per-style bullet physics/hit logic, and the remaining weapon/body animation

@@ -2,11 +2,12 @@ import type {
   ServerSnapshotMessage,
   SnapshotPlayer,
   SnapshotProjectile,
+  SnapshotWeaponPickup,
 } from "./protocol";
 import type { SoldatAnimationName } from "./sim";
 import { GAME_MODES, MODE_LABELS, type FlagKind, type FlagStatus, type RoundState } from "./gameModes";
 
-const MAGIC = new Uint8Array([0x53, 0x4e, 0x50, 0x06]); // "SNP" + codec version 6
+const MAGIC = new Uint8Array([0x53, 0x4e, 0x50, 0x07]); // "SNP" + codec version 7
 const MAX_ITEMS = 0xffff;
 const MAX_STRINGS = 0xffff;
 const SOLDAT_TICKS_PER_SECOND = 60;
@@ -26,6 +27,7 @@ const ANIMATIONS: SoldatAnimationName[] = [
   "prone",
   "proneMove",
   "getUp",
+  "throwWeapon",
 ];
 const ANIMATION_IDS = new Map(ANIMATIONS.map((animation, index) => [animation, index]));
 const textEncoder = new TextEncoder();
@@ -38,7 +40,7 @@ export function isSnapshotDatagram(data: Uint8Array): boolean {
 }
 
 export function encodeSnapshotDatagram(snapshot: ServerSnapshotMessage): Uint8Array {
-  if (snapshot.players.length > MAX_ITEMS || snapshot.projectiles.length > MAX_ITEMS) {
+  if (snapshot.players.length > MAX_ITEMS || snapshot.projectiles.length > MAX_ITEMS || snapshot.pickups.length > MAX_ITEMS) {
     throw new Error("Snapshot contains too many entities");
   }
 
@@ -54,6 +56,7 @@ export function encodeSnapshotDatagram(snapshot: ServerSnapshotMessage): Uint8Ar
   writer.u16(strings.length);
   writer.u16(snapshot.players.length);
   writer.u16(snapshot.projectiles.length);
+  writer.u16(snapshot.pickups.length);
   for (const value of strings) {
     const encoded = textEncoder.encode(value);
     if (encoded.byteLength > MAX_ITEMS) {
@@ -69,6 +72,7 @@ export function encodeSnapshotDatagram(snapshot: ServerSnapshotMessage): Uint8Ar
   for (const projectile of snapshot.projectiles) {
     writeProjectile(writer, projectile, stringIds);
   }
+  for (const pickup of snapshot.pickups) writePickup(writer, pickup, stringIds);
   return writer.finish();
 }
 
@@ -84,6 +88,7 @@ export function decodeSnapshotDatagram(data: Uint8Array): ServerSnapshotMessage 
   const stringCount = reader.u16();
   const playerCount = reader.u16();
   const projectileCount = reader.u16();
+  const pickupCount = reader.u16();
   const strings: string[] = [];
   for (let index = 0; index < stringCount; index += 1) {
     strings.push(textDecoder.decode(reader.bytes(reader.u16())));
@@ -95,8 +100,9 @@ export function decodeSnapshotDatagram(data: Uint8Array): ServerSnapshotMessage 
     { length: projectileCount },
     () => readProjectile(reader, strings),
   );
+  const pickups = Array.from({ length: pickupCount }, () => readPickup(reader, strings));
   reader.finish();
-  return { type: "snapshot", tick, serverTime, players, projectiles, round };
+  return { type: "snapshot", tick, serverTime, players, projectiles, pickups, round };
 }
 
 function snapshotStrings(snapshot: ServerSnapshotMessage): string[] {
@@ -112,6 +118,7 @@ function snapshotStrings(snapshot: ServerSnapshotMessage): string[] {
     strings.add(projectile.weaponName);
     strings.add(projectile.color);
   }
+  for (const pickup of snapshot.pickups) strings.add(pickup.weaponName);
   for (const objective of snapshot.round.objectives) {
     if (objective.carrierId) strings.add(objective.carrierId);
   }
@@ -200,7 +207,9 @@ function writePlayer(
   writer.f32(player.forceY);
   writer.f32(player.simulationAccumulator);
   writer.u32(player.simulationTick);
-  writer.u16(player.weaponIndex);
+  writer.u8(player.weaponIndex);
+  writer.u8(player.primaryWeaponIndex);
+  writer.u8(player.secondaryWeaponIndex);
   writer.u16(stringId(strings, player.weaponName));
   writer.u16(player.ammoInClip);
   writer.f32(player.reloadProgress);
@@ -241,7 +250,9 @@ function readPlayer(reader: ByteReader, strings: string[]): SnapshotPlayer {
   const forceY = reader.f32();
   const simulationAccumulator = reader.f32();
   const simulationTick = reader.u32();
-  const weaponIndex = reader.u16();
+  const weaponIndex = reader.u8();
+  const primaryWeaponIndex = reader.u8();
+  const secondaryWeaponIndex = reader.u8();
   const weaponName = readString(reader, strings);
   const ammoInClip = reader.u16();
   const reloadProgress = reader.f32();
@@ -287,6 +298,8 @@ function readPlayer(reader: ByteReader, strings: string[]): SnapshotPlayer {
     wasRunningLeft: (flags & 32) !== 0,
     proneDirection: (flags & 64) !== 0 ? -1 : 1,
     weaponIndex,
+    primaryWeaponIndex,
+    secondaryWeaponIndex,
     weaponName,
     ammoInClip,
     reloadProgress,
@@ -340,6 +353,24 @@ function readProjectile(reader: ByteReader, strings: string[]): SnapshotProjecti
     weaponName: readString(reader, strings),
     bulletStyle: reader.u8(),
     color: readString(reader, strings),
+  };
+}
+
+function writePickup(writer: ByteWriter, pickup: SnapshotWeaponPickup, strings: Map<string, number>): void {
+  writer.u32(pickup.id);
+  writer.u16(pickup.weaponIndex);
+  writer.u16(stringId(strings, pickup.weaponName));
+  writer.u16(pickup.ammo);
+  writer.f32(pickup.x); writer.f32(pickup.y);
+  writer.f32(pickup.vx); writer.f32(pickup.vy);
+  writer.u16(pickup.ageTicks);
+}
+
+function readPickup(reader: ByteReader, strings: string[]): SnapshotWeaponPickup {
+  return {
+    id: reader.u32(), weaponIndex: reader.u16(), weaponName: readString(reader, strings),
+    ammo: reader.u16(), x: reader.f32(), y: reader.f32(), vx: reader.f32(), vy: reader.f32(),
+    ageTicks: reader.u16(),
   };
 }
 

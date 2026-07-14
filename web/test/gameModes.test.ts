@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  CLASSIC_GAME_MODES,
   GAME_MODES,
   chooseNext,
   inferredMapModes,
@@ -9,10 +10,11 @@ import {
 
 describe("classic Soldat room modes", () => {
   test("exposes all seven native game styles", () => {
-    expect(GAME_MODES).toEqual([
+    expect(CLASSIC_GAME_MODES).toEqual([
       "deathmatch", "pointmatch", "teammatch", "ctf",
       "rambomatch", "infiltration", "htf",
     ]);
+    expect(GAME_MODES).toContain("knifeDeathmatch");
     expect(GAME_MODES.filter(isTeamMode)).toEqual(["teammatch", "ctf", "infiltration", "htf"]);
   });
 

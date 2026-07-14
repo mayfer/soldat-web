@@ -78,6 +78,7 @@ function fixtureSnapshot(playerCount: number, projectileCount: number): ServerSn
     serverTime: 1_750_000_000_000,
     players,
     projectiles,
+    pickups: [],
     round: {
       mode: "ctf",
       modeLabel: "Capture the Flag",
@@ -122,6 +123,8 @@ function fixturePlayer(index: number): SnapshotPlayer {
     wasRunningLeft: index % 2 === 0,
     proneDirection: index % 2 === 0 ? 1 : -1,
     weaponIndex: 2,
+    primaryWeaponIndex: 2,
+    secondaryWeaponIndex: 11,
     weaponName: "Ak-74",
     ammoInClip: 27,
     reloading: false,

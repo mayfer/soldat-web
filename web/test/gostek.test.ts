@@ -48,6 +48,7 @@ describe("source Gostek animation metadata", () => {
       prone: "lezy.poa",
       proneMove: "lezyidzie.poa",
       getUp: "wstaje.poa",
+      throwWeapon: "wyrzuca.poa",
     });
 
     for (const name of typedKeys(SOLDAT_ANIMATION_POA_FILES)) {
@@ -64,7 +65,7 @@ describe("source Gostek animation metadata", () => {
   });
 
   test("documents every native body-animation gap in the reduced enum", async () => {
-    expect(Object.keys(UNREPRESENTED_NATIVE_BODY_ANIMATIONS)).toHaveLength(30);
+    expect(Object.keys(UNREPRESENTED_NATIVE_BODY_ANIMATIONS)).toHaveLength(29);
     expect(UNREPRESENTED_NATIVE_BODY_ANIMATIONS.throw).toEqual({
       poaFile: "rzuca.poa",
       aimMode: "throwArmLengths",

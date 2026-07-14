@@ -7,8 +7,8 @@ import {
 import type { WeaponListResponse } from "./weapons";
 import type { RoundState, RoomConfig, RoomSummary, TeamId } from "./gameModes";
 
-// v7 adds room routing, classic mode state, teams, and objectives.
-export const PROTOCOL_VERSION = 7;
+// v8 adds authoritative weapon slots, throwing commands, and world pickups.
+export const PROTOCOL_VERSION = 8;
 
 export type TransportName = "websocket" | "webtransport";
 
@@ -68,6 +68,8 @@ export type SnapshotPlayer = {
   wasRunningLeft: boolean;
   proneDirection: -1 | 1;
   weaponIndex: number;
+  primaryWeaponIndex: number;
+  secondaryWeaponIndex: number;
   weaponName: string;
   ammoInClip: number;
   reloading: boolean;
@@ -103,6 +105,18 @@ export type SnapshotProjectile = {
   color: string;
 };
 
+export type SnapshotWeaponPickup = {
+  id: number;
+  weaponIndex: number;
+  weaponName: string;
+  ammo: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  ageTicks: number;
+};
+
 export type GameEventKind =
   | "fire"
   | "reload"
@@ -110,7 +124,9 @@ export type GameEventKind =
   | "hit"
   | "death"
   | "explosion"
-  | "spawn";
+  | "spawn"
+  | "weaponDrop"
+  | "weaponPickup";
 
 export type ServerGameEvent = {
   id: number;
@@ -155,6 +171,7 @@ export type ServerSnapshotMessage = {
   serverTime: number;
   players: SnapshotPlayer[];
   projectiles: SnapshotProjectile[];
+  pickups: SnapshotWeaponPickup[];
   round: RoundState;
 };
 
@@ -251,6 +268,7 @@ function parseInputState(value: unknown): InputState | undefined {
     "prone",
     "jet",
     "fire",
+    "throwWeapon",
   ] as const;
   if (booleans.some((field) => typeof value[field] !== "boolean")) {
     return undefined;
@@ -260,6 +278,12 @@ function parseInputState(value: unknown): InputState | undefined {
     (value.seq as number) < 0 ||
     !Number.isSafeInteger(value.fireId) ||
     (value.fireId as number) < 0 ||
+    !Number.isSafeInteger(value.throwId) ||
+    (value.throwId as number) < 0 ||
+    (value.throwId as number) > 0x7fff_ffff ||
+    !Number.isSafeInteger(value.throwChargeTicks) ||
+    (value.throwChargeTicks as number) < 0 ||
+    (value.throwChargeTicks as number) > 30 ||
     !Number.isSafeInteger(value.weaponIndex) ||
     !Number.isFinite(value.aimX) ||
     !Number.isFinite(value.aimY)
@@ -270,6 +294,9 @@ function parseInputState(value: unknown): InputState | undefined {
   return {
     seq: value.seq as number,
     fireId: value.fireId as number,
+    throwId: value.throwId as number,
+    throwChargeTicks: value.throwChargeTicks as number,
+    throwWeapon: value.throwWeapon as boolean,
     left: value.left as boolean,
     right: value.right as boolean,
     up: value.up as boolean,
