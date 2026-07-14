@@ -1,5 +1,5 @@
 import { readdir } from "node:fs/promises";
-import { extname, resolve } from "node:path";
+import { extname, isAbsolute, relative, resolve } from "node:path";
 import { BASE_ROOT, isInsideBaseRoot } from "./maps";
 
 export const WEB_ROOT = resolve(import.meta.dir, "../../public");
@@ -9,7 +9,8 @@ const assetPathCache = new Map<string, string | undefined>();
 export async function servePublic(pathname: string): Promise<Response | undefined> {
   const publicPath = pathname === "/" ? "index.html" : pathname.slice(1);
   const absolutePath = resolve(WEB_ROOT, publicPath);
-  if (!absolutePath.startsWith(WEB_ROOT)) {
+  const relativePath = relative(WEB_ROOT, absolutePath);
+  if (relativePath.startsWith("..") || isAbsolute(relativePath)) {
     return new Response("Not found", { status: 404 });
   }
   const file = Bun.file(absolutePath);
@@ -43,10 +44,15 @@ async function findAssetPath(rawPath: string): Promise<string | undefined> {
     return cached;
   }
 
-  const parts = rawPath
-    .split("/")
-    .map((part) => decodeURIComponent(part))
-    .filter(Boolean);
+  let parts: string[];
+  try {
+    parts = rawPath
+      .split("/")
+      .map((part) => decodeURIComponent(part))
+      .filter(Boolean);
+  } catch {
+    return undefined;
+  }
   if (parts.some((part) => part === ".." || part.includes("\0"))) {
     return undefined;
   }
@@ -54,10 +60,13 @@ async function findAssetPath(rawPath: string): Promise<string | undefined> {
   let cursor = BASE_ROOT;
   for (let index = 0; index < parts.length; index += 1) {
     const part = parts[index];
+    const isLeaf = index === parts.length - 1;
     const entries = await readdir(cursor, { withFileTypes: true }).catch(() => []);
+    const exactMatch = entries.find((entry) => entry.name.toLowerCase() === part.toLowerCase());
     const match =
-      entries.find((entry) => entry.name.toLowerCase() === part.toLowerCase()) ??
-      extensionFallback(entries, part, index === parts.length - 1);
+      pngOverride(entries, part, isLeaf) ??
+      exactMatch ??
+      extensionFallback(entries, part, isLeaf);
     if (!match) {
       assetPathCache.set(rawPath, undefined);
       return undefined;
@@ -71,6 +80,19 @@ async function findAssetPath(rawPath: string): Promise<string | undefined> {
   }
   assetPathCache.set(rawPath, cursor);
   return cursor;
+}
+
+function pngOverride(
+  entries: Array<{ name: string }>,
+  requested: string,
+  isLeaf: boolean,
+): { name: string } | undefined {
+  if (!isLeaf || !requested.includes(".")) {
+    return undefined;
+  }
+  const requestedBase = requested.replace(/\.[^.]+$/, "").toLowerCase();
+  const pngName = `${requestedBase}.png`;
+  return entries.find((entry) => entry.name.toLowerCase() === pngName);
 }
 
 function extensionFallback(

@@ -1,5 +1,10 @@
-import type { PmsMap, PmsPolygon, Vec2 } from "./pms";
-import { heldWeaponMuzzleLocalOffset } from "./weaponGeometry";
+import { sectorAt, type PmsMap, type PmsPolygon, type Vec2 } from "./pms";
+import {
+  composeGostekSkeleton,
+  gostekFireGeometry,
+  gostekPositionForLegsAnimation,
+  type GostekAnimationLibrary,
+} from "./gostek";
 import {
   fireIntervalSeconds,
   isMeleeWeapon,
@@ -9,17 +14,36 @@ import {
 
 export type InputState = {
   seq: number;
+  /** Last client-predicted shot; monotonically increasing and echoed by the server. */
+  fireId: number;
   left: boolean;
   right: boolean;
   up: boolean;
   down: boolean;
   jump: boolean;
+  prone: boolean;
   jet: boolean;
   fire: boolean;
   weaponIndex: number;
   aimX: number;
   aimY: number;
 };
+
+export type SoldatAnimationName =
+  | "stand"
+  | "run"
+  | "runBack"
+  | "jump"
+  | "jumpSide"
+  | "fall"
+  | "crouch"
+  | "crouchRun"
+  | "crouchRunBack"
+  | "roll"
+  | "rollBack"
+  | "prone"
+  | "proneMove"
+  | "getUp";
 
 export type SimPlayer = {
   id: string;
@@ -39,6 +63,8 @@ export type SimPlayer = {
   jumpSustainTimer: number;
   jumpDirection: -1 | 0 | 1;
   wasJumping: boolean;
+  wasRunningLeft: boolean;
+  proneDirection: -1 | 1;
   wasFiring: boolean;
   fireCooldown: number;
   weaponIndex: number;
@@ -49,12 +75,51 @@ export type SimPlayer = {
   reloadAmmo: number;
   kills: number;
   deaths: number;
+  /** Native respawn delay in 60 Hz ticks; decremented by the room lifecycle. */
+  respawnCounter: number;
+  legsAnimation: SoldatAnimationName;
+  legsFrame: number;
+  legsFrameTick: number;
+  bodyAnimation: SoldatAnimationName;
+  bodyFrame: number;
+  bodyFrameTick: number;
+  /** Source-native force accumulated by Control for the next 60 Hz Euler tick. */
+  forceX?: number;
+  forceY?: number;
+  /** Fractional wall-clock time not yet consumed by a whole Soldat tick. */
+  simulationAccumulator?: number;
+  /** Per-player stand-in for Soldat's global MainTickCounter. */
+  simulationTick?: number;
+  /** Facing used by Control; Soldat updates it from the aim after Control runs. */
+  direction?: -1 | 1;
+  /** Skeleton.Pos[15] retained by the preceding native sprite update. */
+  retainedPoint15X?: number;
+  retainedPoint15Y?: number;
+  retainedPoint16X?: number;
+  retainedPoint16Y?: number;
+  /** Point/velocity visible to TSprite.Fire during the most recent Control tick. */
+  firePoint15X?: number;
+  firePoint15Y?: number;
+  firePoint16X?: number;
+  firePoint16Y?: number;
+  fireVelocityX?: number;
+  fireVelocityY?: number;
   input: InputState;
+};
+
+export type StepPlayerOptions = {
+  /** Native server skips ControlSprite after 90 ticks without client input. */
+  controlsEnabled?: boolean;
+  /** Canonical POA frames used to retain native Skeleton.Pos[15] across ticks. */
+  gostekAnimations?: GostekAnimationLibrary;
 };
 
 export type SimProjectile = {
   id: number;
   ownerId: string;
+  /** Stable client shot identity used only for prediction reconciliation. */
+  fireId: number;
+  pelletIndex: number;
   x: number;
   y: number;
   previousX: number;
@@ -80,40 +145,37 @@ export type ProjectileHit = {
 };
 
 export const SIM_GRAVITY = 1150;
+/** Constants.pas DEFAULT_HEALTH, assigned to STARTHEALTH by the server. */
+export const SOLDAT_DEFAULT_HEALTH = 150;
 
 const GRAVITY = SIM_GRAVITY;
-const GROUND_ACCELERATION = 1850;
-const AIR_ACCELERATION = 900;
-const GROUND_FRICTION = 12;
-const GROUND_IDLE_TANGENT_STOP_SPEED = 95;
-const GROUND_IDLE_TANGENT_LOCK_DISPLACEMENT = 4;
-const GROUND_IDLE_TANGENT_DAMPING = 26;
-const MAX_RUN_SPEED = 310;
-const JUMP_START_VELOCITY = -330;
-const JUMP_SIDE_START_VELOCITY = -300;
-const JUMP_SUSTAIN_ACCELERATION = -1850;
-const JUMP_SIDE_SUSTAIN_ACCELERATION_X = 1220;
-const JUMP_SIDE_SUSTAIN_ACCELERATION_Y = -1550;
-const JUMP_VERTICAL_SUSTAIN_SECONDS = 6 / 60;
-const JUMP_SIDE_SUSTAIN_SECONDS = 7 / 60;
-const JUMP_SIDE_START_BOOST = 72;
-const JET_ACCELERATION = -1350;
-const JET_TICK_RATE = 60;
-const JET_DRAIN_PER_SECOND = JET_TICK_RATE;
-const JET_GROUND_REGEN_PER_SECOND = JET_TICK_RATE;
-const JET_AIR_REGEN_PER_SECOND = JET_TICK_RATE / 2;
+const SOLDAT_TICK_SECONDS = 1 / 60;
+const SOLDAT_VELOCITY_SCALE = 60;
+// SpriteParts stores these values as Pascal Single fields. Keep the public web
+// velocity in pixels/second, but round native particle values at their actual
+// binary32 assignment boundaries.
+const SOLDAT_GRAVITY_TICK = Math.fround(0.06);
+const SOLDAT_EULER_DAMPING = Math.fround(0.99);
+const SOLDAT_MAX_TICK_VELOCITY = 11;
+const SOLDAT_RUN_SPEED = 0.118;
+const SOLDAT_RUN_SPEED_UP = SOLDAT_RUN_SPEED / 6;
+const SOLDAT_FLY_SPEED = 0.03;
+const SOLDAT_JUMP_SPEED = 0.66;
+const SOLDAT_CROUCH_RUN_SPEED = SOLDAT_RUN_SPEED / 0.6;
+const SOLDAT_ROLL_SPEED = SOLDAT_RUN_SPEED / 1.2;
+const SOLDAT_JUMP_DIR_SPEED = 0.30;
+const SOLDAT_JET_SPEED = 0.10;
+const SURFACE_COEF_X = 0.97;
+const SURFACE_COEF_Y = 0.97;
+const CROUCH_MOVE_SURFACE_COEF_X = 0.85;
+const CROUCH_MOVE_SURFACE_COEF_Y = 0.97;
+const STAND_SURFACE_COEF_X = 0;
+const STAND_SURFACE_COEF_Y = 0;
 const PLAYER_RADIUS = 14;
 const PLAYER_HIT_CENTER_Y = -12;
-const PLAYER_MAP_BODY_Y = -4;
-const PLAYER_MAP_RADIUS = 3;
-const PLAYER_GROUND_SNAP_DISTANCE = 5;
-const PLAYER_HEAD_COLLISION_SPEED = 20;
-const PLAYER_COLLISION_POINTS = [
-  { x: -3.5, y: -12, area: 1 },
-  { x: 3.5, y: -12, area: 1 },
-  { x: 2, y: 2, area: 0 },
-  { x: -2, y: 2, area: 0 },
-] as const;
+const SOLDAT_SPRITE_COLLISION_RADIUS = 3;
+const SOLDAT_SLIDE_LIMIT = 0.2;
+const SOLDAT_RESPAWN_TICKS = 360;
 const GRENADE_SURFACE_COEF = 0.88;
 const POLY_TYPE_NORMAL = 0;
 const POLY_TYPE_ONLY_BULLETS = 1;
@@ -123,6 +185,26 @@ const POLY_TYPE_BOUNCY = 18;
 const POLY_TYPE_BACKGROUND = 24;
 const POLY_TYPE_BACKGROUND_TRANSITION = 25;
 
+const SOLDAT_ANIMATION_DEFS: Record<
+  SoldatAnimationName,
+  { frames: number; speed: number; loop: boolean }
+> = {
+  stand: { frames: 17, speed: 3, loop: true },
+  run: { frames: 38, speed: 1, loop: true },
+  runBack: { frames: 33, speed: 1, loop: true },
+  jump: { frames: 37, speed: 1, loop: false },
+  jumpSide: { frames: 34, speed: 1, loop: false },
+  fall: { frames: 7, speed: 1, loop: false },
+  crouch: { frames: 15, speed: 1, loop: false },
+  crouchRun: { frames: 28, speed: 2, loop: true },
+  crouchRunBack: { frames: 28, speed: 2, loop: true },
+  roll: { frames: 34, speed: 1, loop: false },
+  rollBack: { frames: 32, speed: 1, loop: false },
+  prone: { frames: 27, speed: 1, loop: false },
+  proneMove: { frames: 28, speed: 2, loop: true },
+  getUp: { frames: 25, speed: 1, loop: false },
+};
+
 export function jetFuelLimitForMap(map: Pick<PmsMap, "jetAmount">): number {
   return Math.max(0, Math.floor((119 * map.jetAmount) / 100));
 }
@@ -130,11 +212,13 @@ export function jetFuelLimitForMap(map: Pick<PmsMap, "jetAmount">): number {
 export function createEmptyInput(): InputState {
   return {
     seq: 0,
+    fireId: 0,
     left: false,
     right: false,
     up: false,
     down: false,
     jump: false,
+    prone: false,
     jet: false,
     fire: false,
     weaponIndex: 2,
@@ -160,7 +244,7 @@ export function createPlayer(
     vx: 0,
     vy: 0,
     radius: PLAYER_RADIUS,
-    health: 100,
+    health: SOLDAT_DEFAULT_HEALTH,
     jetFuel: jetFuelLimitForMap(map),
     onGround: false,
     groundNormalX: 0,
@@ -169,6 +253,8 @@ export function createPlayer(
     jumpSustainTimer: 0,
     jumpDirection: 0,
     wasJumping: false,
+    wasRunningLeft: false,
+    proneDirection: 1,
     wasFiring: false,
     fireCooldown: 0,
     weaponIndex,
@@ -179,6 +265,18 @@ export function createPlayer(
     reloadAmmo: 0,
     kills: 0,
     deaths: 0,
+    respawnCounter: 0,
+    legsAnimation: "stand",
+    legsFrame: 1,
+    legsFrameTick: 0,
+    bodyAnimation: "stand",
+    bodyFrame: 1,
+    bodyFrameTick: 0,
+    forceX: 0,
+    forceY: 0,
+    simulationAccumulator: 0,
+    simulationTick: 0,
+    direction: 1,
     input: createEmptyInput(),
   };
 }
@@ -189,7 +287,7 @@ export function respawnPlayer(player: SimPlayer, map: PmsMap): void {
   player.y = spawn.y;
   player.vx = 0;
   player.vy = 0;
-  player.health = 100;
+  player.health = SOLDAT_DEFAULT_HEALTH;
   player.jetFuel = jetFuelLimitForMap(map);
   player.onGround = false;
   player.groundNormalX = 0;
@@ -198,131 +296,864 @@ export function respawnPlayer(player: SimPlayer, map: PmsMap): void {
   player.jumpSustainTimer = 0;
   player.jumpDirection = 0;
   player.wasJumping = false;
+  player.wasRunningLeft = false;
+  player.proneDirection = 1;
   player.wasFiring = false;
   player.fireCooldown = 0;
   player.reloadTimer = 0;
   player.reloadDuration = 0;
   player.reloadWeaponIndex = undefined;
   player.reloadAmmo = 0;
+  player.respawnCounter = 0;
+  player.legsAnimation = "stand";
+  player.legsFrame = 1;
+  player.legsFrameTick = 0;
+  player.bodyAnimation = "stand";
+  player.bodyFrame = 1;
+  player.bodyFrameTick = 0;
+  player.forceX = 0;
+  player.forceY = 0;
+  player.retainedPoint15X = undefined;
+  player.retainedPoint15Y = undefined;
+  player.retainedPoint16X = undefined;
+  player.retainedPoint16Y = undefined;
+  player.firePoint15X = undefined;
+  player.firePoint15Y = undefined;
+  player.firePoint16X = undefined;
+  player.firePoint16Y = undefined;
+  player.fireVelocityX = undefined;
+  player.fireVelocityY = undefined;
 }
 
-export function stepPlayer(player: SimPlayer, map: PmsMap, dt: number): void {
-  const input = player.input;
-  const horizontal = Number(input.right) - Number(input.left);
-  const acceleration = player.onGround ? GROUND_ACCELERATION : AIR_ACCELERATION;
-  const startedOnGround = player.onGround;
-  const startX = player.x;
-  const startY = player.y;
-
-  player.vx += horizontal * acceleration * dt;
-  if (horizontal === 0 && player.onGround) {
-    const friction = Math.max(0, 1 - GROUND_FRICTION * dt);
-    player.vx *= friction;
+/** Advances the native server-owned death countdown by one 60 Hz tick. */
+export function advanceRespawnCounter(player: SimPlayer, map: PmsMap): boolean {
+  if (player.health > 0) {
+    return false;
   }
-  player.vx = clamp(player.vx, -MAX_RUN_SPEED, MAX_RUN_SPEED);
-
-  if (input.jump && !player.wasJumping && player.onGround) {
-    player.x += player.groundNormalX * 2;
-    player.y += player.groundNormalY * 2;
-    player.jumpDirection = horizontal < 0 ? -1 : horizontal > 0 ? 1 : 0;
-    player.jumpSustainTimer =
-      player.jumpDirection === 0 ? JUMP_VERTICAL_SUSTAIN_SECONDS : JUMP_SIDE_SUSTAIN_SECONDS;
-    if (player.jumpDirection === 0) {
-      player.vy = Math.min(player.vy, JUMP_START_VELOCITY);
-    } else {
-      player.vx += player.jumpDirection * JUMP_SIDE_START_BOOST;
-      player.vy = Math.min(player.vy, JUMP_SIDE_START_VELOCITY);
-    }
-    player.onGround = false;
+  if (player.respawnCounter < 1) {
+    respawnPlayer(player, map);
+    return true;
   }
-  player.wasJumping = input.jump;
+  player.respawnCounter -= 1;
+  return false;
+}
 
-  applyJumpSustain(player, horizontal, dt);
+/** Initializes the retained pre-animation Gostek weapon anchors after spawn. */
+export function initializePlayerGostekSkeleton(
+  player: SimPlayer,
+  animations: GostekAnimationLibrary,
+): void {
+  refreshRetainedPoint15(player, animations);
+}
 
-  const jetFuelLimit = jetFuelLimitForMap(map);
-  if (input.jet && player.jetFuel > 0) {
-    player.vy += JET_ACCELERATION * (player.onGround ? 2.25 : 1) * dt;
-    player.jetFuel = Math.max(0, player.jetFuel - JET_DRAIN_PER_SECOND * dt);
-  } else if (!input.jet && player.jetFuel < jetFuelLimit) {
-    const regen = player.onGround ? JET_GROUND_REGEN_PER_SECOND : JET_AIR_REGEN_PER_SECOND;
-    player.jetFuel = Math.min(jetFuelLimit, player.jetFuel + regen * dt);
+export function stepPlayer(
+  player: SimPlayer,
+  map: PmsMap,
+  dt: number,
+  options: StepPlayerOptions = {},
+): boolean {
+  if (!Number.isFinite(dt) || dt <= 0) {
+    return false;
   }
 
-  player.vy += GRAVITY * dt;
-  player.vy = clamp(player.vy, -700, 900);
-  const movementSteps = clamp(
-    Math.ceil(Math.hypot(player.vx * dt, player.vy * dt) / (player.radius * 0.9)),
-    1,
-    3,
+  ensureSoldatMovementState(player);
+  player.simulationAccumulator = (player.simulationAccumulator ?? 0) + dt;
+  const wholeTicks = Math.floor(
+    (player.simulationAccumulator + SOLDAT_TICK_SECONDS * 1e-9) / SOLDAT_TICK_SECONDS,
   );
-  const stepDt = dt / movementSteps;
-  for (let i = 0; i < movementSteps; i += 1) {
-    player.x += player.vx * stepDt;
-    player.y += player.vy * stepDt;
-    resolvePlayerCollision(player, map);
+  if (wholeTicks < 1) {
+    return false;
   }
-  stabilizeIdleGroundContact(player, startX, startY, startedOnGround, horizontal, dt);
 
-  player.fireCooldown = Math.max(0, player.fireCooldown - dt);
+  player.simulationAccumulator -= wholeTicks * SOLDAT_TICK_SECONDS;
+  if (Math.abs(player.simulationAccumulator) < SOLDAT_TICK_SECONDS * 1e-9) {
+    player.simulationAccumulator = 0;
+  }
+
+  let respawned = false;
+  for (let tick = 0; tick < wholeTicks; tick += 1) {
+    respawned =
+      stepPlayerSoldatTick(
+        player,
+        map,
+        options.controlsEnabled !== false,
+        options.gostekAnimations,
+      ) || respawned;
+  }
+  return respawned;
+}
+
+/**
+ * Visual-only position between two native 60 Hz ticks. The authoritative
+ * state remains untouched; this evaluates the next Euler displacement at a
+ * fractional tick so high-refresh displays do not show repeated 60 Hz poses.
+ */
+export function extrapolatePlayerEulerPosition(
+  player: Pick<SimPlayer, "x" | "y" | "vx" | "vy" | "forceX" | "forceY">,
+  tickFraction: number,
+): Vec2 {
+  const fraction = clamp(tickFraction, 0, 1);
+  return {
+    x:
+      player.x +
+      (player.vx / SOLDAT_VELOCITY_SCALE + (player.forceX ?? 0)) * fraction,
+    y:
+      player.y +
+      (player.vy / SOLDAT_VELOCITY_SCALE +
+        (player.forceY ?? 0) +
+        SOLDAT_GRAVITY_TICK) *
+        fraction,
+  };
+}
+
+function ensureSoldatMovementState(player: SimPlayer): void {
+  player.x = soldatSingle(player.x);
+  player.y = soldatSingle(player.y);
+  player.forceX = soldatSingle(player.forceX ?? 0);
+  player.forceY = soldatSingle(player.forceY ?? 0);
+  player.simulationAccumulator ??= 0;
+  player.simulationTick ??= 0;
+  player.direction ??= 1;
+}
+
+function stepPlayerSoldatTick(
+  player: SimPlayer,
+  map: PmsMap,
+  controlsEnabled: boolean,
+  gostekAnimations: GostekAnimationLibrary | undefined,
+): boolean {
+  // ServerLoop increments MainTickCounter before sprite updates.
+  player.simulationTick = (player.simulationTick ?? 0) + 1;
+  // ControlSprite (and therefore Fire) executes before this tick rebuilds the
+  // skeleton. Retain the point produced by the preceding sprite update.
+  prepareSoldatFirePoint(player, gostekAnimations);
+  // Parts.pas ParticleSystem.Euler: consume the force prepared by the previous
+  // Control tick, move with the undamped velocity, then apply Euler damping.
+  const oldPosition = { x: player.x, y: player.y };
+  let vxTick = webVelocityToSoldat(player.vx);
+  let vyTick = webVelocityToSoldat(player.vy);
+  const forceX = soldatSingle(player.forceX ?? 0);
+  const forceY = soldatSingle((player.forceY ?? 0) + SOLDAT_GRAVITY_TICK);
+  vxTick = soldatSingle(vxTick + forceX);
+  vyTick = soldatSingle(vyTick + forceY);
+  player.x = soldatSingle(player.x + vxTick);
+  player.y = soldatSingle(player.y + vyTick);
+  vxTick = soldatSingle(vxTick * SOLDAT_EULER_DAMPING);
+  vyTick = soldatSingle(vyTick * SOLDAT_EULER_DAMPING);
+  player.vx = soldatVelocityToWeb(vxTick);
+  player.vy = soldatVelocityToWeb(vyTick);
+  // Fire runs before the current Control forces and map collision. Preserve
+  // the particle velocity from that exact phase for InheritedVelocity.
+  player.fireVelocityX = player.vx;
+  player.fireVelocityY = player.vy;
+  player.forceX = 0;
+  player.forceY = 0;
+
+  const controlDirection = player.direction ?? 1;
+  if (controlsEnabled) {
+    player.input.aimX = soldatSmallInt(
+      player.input.aimX + webVelocityToSoldat(player.vx),
+    );
+    player.input.aimY = soldatSmallInt(
+      player.input.aimY + webVelocityToSoldat(player.vy),
+    );
+    applySoldatControls(player, controlDirection);
+  }
+  player.direction = player.input.aimX >= player.x ? 1 : -1;
+  refreshRetainedPoint15(player, gostekAnimations);
+  advanceSoldatAnimations(player);
+
+  resolveSoldatPlayerMapCollision(player, map, oldPosition);
+  if (controlsEnabled) {
+    rechargeSoldatJets(player, map);
+  }
+
+  player.vx = clamp(
+    player.vx,
+    -SOLDAT_MAX_TICK_VELOCITY * SOLDAT_VELOCITY_SCALE,
+    SOLDAT_MAX_TICK_VELOCITY * SOLDAT_VELOCITY_SCALE,
+  );
+  player.vy = clamp(
+    player.vy,
+    -SOLDAT_MAX_TICK_VELOCITY * SOLDAT_VELOCITY_SCALE,
+    SOLDAT_MAX_TICK_VELOCITY * SOLDAT_VELOCITY_SCALE,
+  );
+
+  player.fireCooldown = Math.max(0, player.fireCooldown - SOLDAT_TICK_SECONDS);
   const wasReloading = player.reloadTimer > 0;
-  player.reloadTimer = Math.max(0, player.reloadTimer - dt);
+  player.reloadTimer = Math.max(0, player.reloadTimer - SOLDAT_TICK_SECONDS);
   if (wasReloading && player.reloadTimer === 0) {
     finishReload(player);
   }
 
-  if (player.y > map.bounds.maxY + 400) {
-    player.deaths += 1;
+  const bound = map.sectorsNum * map.sectorsDivision - 50;
+  if (Math.abs(player.x) > bound || Math.abs(player.y) > bound) {
     respawnPlayer(player, map);
+    return true;
   }
+  return false;
 }
 
-function applyJumpSustain(player: SimPlayer, horizontal: number, dt: number): void {
-  if (player.jumpSustainTimer <= 0) {
-    return;
-  }
-  const sustainDt = Math.min(dt, player.jumpSustainTimer);
-  const heldJump = player.input.jump;
-  if (heldJump) {
-    if (player.jumpDirection === 0) {
-      player.vy += JUMP_SUSTAIN_ACCELERATION * sustainDt;
-    } else if (horizontal === player.jumpDirection) {
-      player.vx += player.jumpDirection * JUMP_SIDE_SUSTAIN_ACCELERATION_X * sustainDt;
-      player.vy += JUMP_SIDE_SUSTAIN_ACCELERATION_Y * sustainDt;
-    }
-  }
-  player.jumpSustainTimer = heldJump ? Math.max(0, player.jumpSustainTimer - sustainDt) : 0;
-  if (player.jumpSustainTimer === 0) {
-    player.jumpDirection = 0;
-  }
-}
+export type FireOriginSource = Pick<
+  SimPlayer,
+  | "x"
+  | "y"
+  | "direction"
+  | "legsAnimation"
+  | "legsFrame"
+  | "bodyAnimation"
+  | "bodyFrame"
+  | "firePoint15X"
+  | "firePoint15Y"
+  | "firePoint16X"
+  | "firePoint16Y"
+> & { input: Pick<InputState, "aimX" | "aimY"> };
 
-export type FireOriginSource = {
-  x: number;
-  y: number;
-  input: Pick<InputState, "aimX" | "aimY">;
+export type FireAimMode = "cursor" | "hands";
+
+export type PlayerFireGeometry = {
+  point15: Vec2;
+  direction: Vec2;
+  origin: Vec2;
 };
-
-export function aimDirectionForPlayer(player: FireOriginSource): Vec2 {
-  const dx = player.input.aimX - player.x;
-  const dy = player.input.aimY - (player.y + PLAYER_HIT_CENTER_Y);
-  const length = Math.hypot(dx, dy) || 1;
-  return { x: dx / length, y: dy / length };
-}
 
 export function fireOriginForPlayer(
   player: FireOriginSource,
-  weaponName: string | undefined,
+  animations: GostekAnimationLibrary,
+  map?: PmsMap,
+  aimMode: FireAimMode = "cursor",
 ): Vec2 {
-  const aim = aimDirectionForPlayer(player);
-  const facing = aim.x < 0 ? -1 : 1;
-  const localMuzzle = heldWeaponMuzzleLocalOffset(weaponName, {
-    x: Math.abs(aim.x),
-    y: aim.y,
-  });
+  return playerFireGeometry(player, animations, map, aimMode).origin;
+}
+
+/** Native prior-skeleton cursor direction and TSprite.Fire origin. */
+export function playerFireGeometry(
+  player: FireOriginSource,
+  animations: GostekAnimationLibrary,
+  map?: PmsMap,
+  aimMode: FireAimMode = "cursor",
+): PlayerFireGeometry {
+  let point15: Vec2;
+  let direction: Vec2;
+  let origin: Vec2;
+
+  if (Number.isFinite(player.firePoint15X) && Number.isFinite(player.firePoint15Y)) {
+    point15 = soldatVector(player.firePoint15X ?? 0, player.firePoint15Y ?? 0);
+    direction =
+      aimMode === "hands" &&
+      Number.isFinite(player.firePoint16X) &&
+      Number.isFinite(player.firePoint16Y)
+        ? soldatNormalize({
+            x: point15.x - (player.firePoint16X ?? 0),
+            y: point15.y - (player.firePoint16Y ?? 0),
+          })
+        : soldatNormalize({
+            x: player.input.aimX - point15.x,
+            y: player.input.aimY - point15.y,
+          });
+    origin = soldatVector(
+      point15.x - direction.x * 4,
+      point15.y - direction.y * 4 - 2,
+    );
+  } else {
+    const poseInput = gostekPoseInput(player);
+    const geometry = gostekFireGeometry(poseInput, animations);
+    point15 = soldatVector(geometry.hand.x, geometry.hand.y);
+    if (aimMode === "hands") {
+      const pose = composeGostekSkeleton(poseInput, animations);
+      const point16 = pose.points[15];
+      direction = point16
+        ? soldatNormalize({ x: point15.x - point16.x, y: point15.y - point16.y })
+        : soldatNormalize(geometry.direction);
+    } else {
+      direction = soldatNormalize(geometry.direction);
+    }
+    origin = soldatVector(
+      point15.x - direction.x * 4,
+      point15.y - direction.y * 4 - 2,
+    );
+  }
+
+  // Sprites.pas lowers an origin which starts inside a participating polygon.
+  if (map && soldatFireOriginCollides(map, origin)) {
+    origin = soldatVector(origin.x, origin.y + 2.5);
+  }
+  return { point15, direction, origin };
+}
+
+function prepareSoldatFirePoint(
+  player: SimPlayer,
+  animations: GostekAnimationLibrary | undefined,
+): void {
+  if (
+    animations &&
+    (!Number.isFinite(player.retainedPoint15X) ||
+      !Number.isFinite(player.retainedPoint15Y) ||
+      !Number.isFinite(player.retainedPoint16X) ||
+      !Number.isFinite(player.retainedPoint16Y))
+  ) {
+    refreshRetainedPoint15(player, animations);
+  }
+  player.firePoint15X = player.retainedPoint15X;
+  player.firePoint15Y = player.retainedPoint15Y;
+  player.firePoint16X = player.retainedPoint16X;
+  player.firePoint16Y = player.retainedPoint16Y;
+}
+
+function refreshRetainedPoint15(
+  player: SimPlayer,
+  animations: GostekAnimationLibrary | undefined,
+): void {
+  if (!animations) {
+    return;
+  }
+  const pose = composeGostekSkeleton(gostekPoseInput(player), animations);
+  const point15 = pose.points[14];
+  const point16 = pose.points[15];
+  if (!point15 || !point16) {
+    throw new Error("Canonical Gostek pose is missing weapon points 15/16");
+  }
+  player.retainedPoint15X = soldatSingle(point15.x);
+  player.retainedPoint15Y = soldatSingle(point15.y);
+  player.retainedPoint16X = soldatSingle(point16.x);
+  player.retainedPoint16Y = soldatSingle(point16.y);
+}
+
+function gostekPoseInput(player: FireOriginSource) {
   return {
-    x: player.x + facing * localMuzzle.x,
-    y: player.y + localMuzzle.y,
-  };
+    origin: { x: player.x, y: player.y },
+    aim: { x: player.input.aimX, y: player.input.aimY },
+    direction: player.direction ?? (player.input.aimX >= player.x ? 1 : -1),
+    position: gostekPositionForLegsAnimation(player.legsAnimation),
+    legs: { animation: player.legsAnimation, frame: player.legsFrame },
+    body: { animation: player.bodyAnimation, frame: player.bodyFrame },
+  } as const;
+}
+
+function soldatFireOriginCollides(map: PmsMap, origin: Vec2): boolean {
+  for (const polygon of soldatSectorPolygons(map, origin, true)) {
+    // PolyMap.pas CollisionTest EXCLUDED1 plus non-flag EXCLUDED2.
+    if (
+      polygon.type === 1 ||
+      polygon.type === 2 ||
+      polygon.type === 3 ||
+      polygon.type === 11 ||
+      polygon.type === 13 ||
+      polygon.type === 15 ||
+      polygon.type === 17 ||
+      polygon.type === 21 ||
+      polygon.type === 22 ||
+      polygon.type === 23 ||
+      polygon.type === 24 ||
+      polygon.type === 25
+    ) {
+      continue;
+    }
+    if (soldatPointInPolygon(origin, polygon)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function applySoldatControls(player: SimPlayer, direction: -1 | 1): void {
+  const networkInput = player.input;
+  const resolved = resolveConflictingDirections(player, networkInput);
+  player.input = resolved.input;
+  try {
+    applyProneTransitions(player, direction);
+    const input = player.input;
+
+    applySoldatJetControl(player, direction, resolved.pressedBothDirections);
+
+    if (isRollingAnimation(player.bodyAnimation)) {
+      applyRollingControl(player, direction);
+    } else if (input.right && input.down) {
+      applyDownRightControl(player, direction);
+    } else if (input.left && input.down) {
+      applyDownLeftControl(player, direction);
+    } else if (
+      player.legsAnimation === "prone" ||
+      player.legsAnimation === "proneMove" ||
+      player.legsAnimation === "getUp"
+    ) {
+      applyProneControl(player);
+    } else if (input.right && input.jump) {
+      applySideJumpControl(player, direction, 1);
+    } else if (input.left && input.jump) {
+      applySideJumpControl(player, direction, -1);
+    } else if (input.jump) {
+      applyVerticalJumpControl(player);
+    } else if (input.down) {
+      if (player.onGround) {
+        applyLegsAnimation(player, "crouch", 1);
+      }
+    } else if (input.right) {
+      applyLegsAnimation(player, direction === 1 ? "run" : "runBack", 1);
+      if (player.onGround) {
+        player.forceX = soldatSingle(SOLDAT_RUN_SPEED);
+        player.forceY = soldatSingle(-SOLDAT_RUN_SPEED_UP);
+      } else {
+        player.forceX = soldatSingle(SOLDAT_FLY_SPEED);
+      }
+    } else if (input.left) {
+      applyLegsAnimation(player, direction === -1 ? "run" : "runBack", 1);
+      if (player.onGround) {
+        player.forceX = soldatSingle(-SOLDAT_RUN_SPEED);
+        player.forceY = soldatSingle(-SOLDAT_RUN_SPEED_UP);
+      } else {
+        player.forceX = soldatSingle(-SOLDAT_FLY_SPEED);
+      }
+    } else if (player.onGround) {
+      applyLegsAnimation(player, "stand", 1);
+    } else {
+      applyLegsAnimation(player, "fall", 1);
+    }
+
+    synchronizeRollAnimations(player);
+    finishRollIfComplete(player, direction);
+  } finally {
+    // A network packet describes raw held keys. Native conflict handling
+    // mutates only the current ControlSprite invocation, not the packet that is
+    // reused if a datagram is lost.
+    player.input = networkInput;
+  }
+}
+
+function resolveConflictingDirections(
+  player: SimPlayer,
+  input: InputState,
+): { input: InputState; pressedBothDirections: boolean } {
+  const pressedBothDirections = input.left && input.right;
+  if (!pressedBothDirections) {
+    player.wasRunningLeft = input.left;
+    player.wasJumping = input.jump;
+    return { input, pressedBothDirections: false };
+  }
+
+  const resolved = { ...input };
+  if (player.wasJumping) {
+    if (player.wasRunningLeft) {
+      resolved.right = false;
+    } else {
+      resolved.left = false;
+    }
+  } else if (player.wasRunningLeft) {
+    resolved.left = false;
+  } else {
+    resolved.right = false;
+  }
+  return { input: resolved, pressedBothDirections: true };
+}
+
+function applyProneTransitions(player: SimPlayer, direction: -1 | 1): void {
+  const isProne =
+    player.legsAnimation === "prone" ||
+    player.legsAnimation === "proneMove";
+
+  if (
+    player.input.prone &&
+    player.legsAnimation !== "getUp" &&
+    !isProne
+  ) {
+    setAnimation(player, "legs", "prone", 1);
+    setAnimation(player, "body", "prone", 1);
+    player.proneDirection = direction;
+    return;
+  }
+
+  if (
+    isProne &&
+    (player.input.prone || direction !== player.proneDirection) &&
+    ((player.legsAnimation === "prone" && player.legsFrame > 23) ||
+      player.legsAnimation === "proneMove")
+  ) {
+    setAnimation(player, "legs", "getUp", 9);
+    setAnimation(player, "body", "getUp", 9);
+    return;
+  }
+
+  if (player.legsAnimation !== "getUp") {
+    return;
+  }
+
+  if (player.legsFrame > 20 && player.onGround && player.input.jump) {
+    if (player.input.left || player.input.right) {
+      setAnimation(player, "legs", "jumpSide", player.legsFrame - 20);
+    } else {
+      setAnimation(player, "legs", "jump", player.legsFrame - 15);
+    }
+    setAnimation(player, "body", "stand", 1);
+    return;
+  }
+
+  if (player.legsFrame > 23) {
+    if (player.input.left || player.input.right) {
+      const forward = (direction === 1) !== player.input.left;
+      setAnimation(player, "legs", forward ? "run" : "runBack", 1);
+    } else {
+      setAnimation(player, "legs", "stand", 1);
+    }
+    setAnimation(player, "body", "stand", 1);
+  }
+}
+
+function applySoldatJetControl(
+  player: SimPlayer,
+  direction: -1 | 1,
+  pressedBothDirections: boolean,
+): void {
+  const input = player.input;
+  const startsBackflip =
+    input.jet &&
+    ((player.legsAnimation === "jumpSide" &&
+      ((direction === -1 && input.right) ||
+        (direction === 1 && input.left) ||
+        pressedBothDirections)) ||
+      (player.legsAnimation === "rollBack" && input.jump));
+
+  if (startsBackflip) {
+    setAnimation(player, "body", "rollBack", 1);
+    applyLegsAnimation(player, "rollBack", 1);
+    return;
+  }
+
+  if (!input.jet || player.jetFuel <= 0) {
+    return;
+  }
+
+  const jetSpeed = SOLDAT_GRAVITY_TICK > 0.05 ? SOLDAT_JET_SPEED : SOLDAT_GRAVITY_TICK * 2;
+  if (player.onGround) {
+    player.forceY = soldatSingle(-2.5 * jetSpeed);
+  } else if (player.legsAnimation === "prone" || player.legsAnimation === "proneMove") {
+    player.forceX = soldatSingle((player.forceX ?? 0) + direction * jetSpeed * 0.5);
+  } else {
+    player.forceY = soldatSingle((player.forceY ?? 0) - jetSpeed);
+  }
+
+  if (
+    player.legsAnimation !== "getUp" &&
+    player.bodyAnimation !== "roll" &&
+    player.bodyAnimation !== "rollBack"
+  ) {
+    applyLegsAnimation(player, "fall", 1);
+  }
+  player.jetFuel = Math.max(0, player.jetFuel - 1);
+}
+
+function applyRollingControl(player: SimPlayer, direction: -1 | 1): void {
+  if (player.legsAnimation === "roll") {
+    player.forceX = soldatSingle(
+      direction * (player.onGround ? SOLDAT_ROLL_SPEED : 2 * SOLDAT_FLY_SPEED),
+    );
+    return;
+  }
+  if (player.legsAnimation !== "rollBack") {
+    return;
+  }
+
+  player.forceX = soldatSingle(
+    -direction * (player.onGround ? SOLDAT_ROLL_SPEED : 2 * SOLDAT_FLY_SPEED),
+  );
+  if (player.legsFrame > 1 && player.legsFrame < 8 && player.input.jump) {
+    player.forceY = soldatSingle((player.forceY ?? 0) - SOLDAT_JUMP_DIR_SPEED * 1.5);
+    player.forceX = soldatSingle(player.forceX * 0.5);
+    player.vx = soldatVelocityToWeb(
+      soldatSingle(webVelocityToSoldat(player.vx) * 0.8),
+    );
+  }
+}
+
+function applyDownRightControl(player: SimPlayer, direction: -1 | 1): void {
+  if (!player.onGround) {
+    return;
+  }
+
+  if (canStartRoll(player)) {
+    const animation: SoldatAnimationName = direction === 1 ? "roll" : "rollBack";
+    setAnimation(player, "body", animation, 1);
+    setAnimation(player, "legs", animation, 1);
+  } else {
+    applyLegsAnimation(player, direction === 1 ? "crouchRun" : "crouchRunBack", 1);
+  }
+
+  if (player.legsAnimation === "crouchRun" || player.legsAnimation === "crouchRunBack") {
+    player.forceX = soldatSingle(SOLDAT_CROUCH_RUN_SPEED);
+  } else if (player.legsAnimation === "roll" || player.legsAnimation === "rollBack") {
+    // This asymmetric initiation force is present only in Soldat's right branch.
+    player.forceX = soldatSingle(2 * SOLDAT_CROUCH_RUN_SPEED);
+  }
+}
+
+function applyDownLeftControl(player: SimPlayer, direction: -1 | 1): void {
+  if (!player.onGround) {
+    return;
+  }
+
+  if (canStartRoll(player)) {
+    const animation: SoldatAnimationName = direction === 1 ? "rollBack" : "roll";
+    setAnimation(player, "body", animation, 1);
+    setAnimation(player, "legs", animation, 1);
+  } else {
+    applyLegsAnimation(player, direction === 1 ? "crouchRunBack" : "crouchRun", 1);
+  }
+
+  if (player.legsAnimation === "crouchRun" || player.legsAnimation === "crouchRunBack") {
+    player.forceX = soldatSingle(-SOLDAT_CROUCH_RUN_SPEED);
+  }
+}
+
+function canStartRoll(player: SimPlayer): boolean {
+  return (
+    player.legsAnimation === "run" ||
+    player.legsAnimation === "runBack" ||
+    player.legsAnimation === "fall" ||
+    player.legsAnimation === "proneMove" ||
+    (player.legsAnimation === "prone" && player.legsFrame >= 24)
+  );
+}
+
+function applyProneControl(player: SimPlayer): void {
+  if (player.legsAnimation === "getUp") {
+    // GetUp is part of the prone branch condition, but Control.pas performs no
+    // movement work for it here. Other source branches own that transition.
+    return;
+  }
+  if (!player.onGround) {
+    return;
+  }
+  if (
+    (player.legsAnimation === "prone" && player.legsFrame > 25) ||
+    player.legsAnimation === "proneMove"
+  ) {
+    if (player.input.left || player.input.right) {
+      if (player.legsFrame < 4 || player.legsFrame > 14) {
+        player.forceX = soldatSingle(
+          player.input.left ? -SOLDAT_RUN_SPEED * 4 : SOLDAT_RUN_SPEED * 4,
+        );
+      }
+      if (player.legsAnimation !== "proneMove") {
+        setAnimation(player, "legs", "proneMove", 1);
+      }
+      setAnimation(player, "body", "proneMove", 1);
+    } else {
+      if (player.legsAnimation !== "prone") {
+        setAnimation(player, "legs", "prone", 26);
+      }
+      player.legsFrame = 26;
+    }
+  }
+}
+
+function applySideJumpControl(
+  player: SimPlayer,
+  direction: -1 | 1,
+  movementDirection: -1 | 1,
+): void {
+  if (player.onGround) {
+    if (canStartSideJump(player.legsAnimation)) {
+      applyLegsAnimation(player, "jumpSide", 1);
+    }
+    if (player.legsFrame === SOLDAT_ANIMATION_DEFS[player.legsAnimation].frames) {
+      applyLegsAnimation(player, "run", 1);
+    }
+  } else if (player.legsAnimation === "roll" || player.legsAnimation === "rollBack") {
+    const runningForward = direction === movementDirection;
+    applyLegsAnimation(player, runningForward ? "run" : "runBack", 1);
+  }
+
+  if (player.legsAnimation === "jump" && player.legsFrame < 10) {
+    applyLegsAnimation(player, "jumpSide", 1);
+  }
+  if (
+    player.legsAnimation === "jumpSide" &&
+    player.legsFrame > 3 &&
+    player.legsFrame < 11
+  ) {
+    player.forceX = soldatSingle(movementDirection * SOLDAT_JUMP_DIR_SPEED);
+    player.forceY = soldatSingle(-SOLDAT_JUMP_DIR_SPEED / 1.2);
+  }
+}
+
+function canStartSideJump(animation: SoldatAnimationName): boolean {
+  return (
+    animation === "run" ||
+    animation === "runBack" ||
+    animation === "stand" ||
+    animation === "crouch" ||
+    animation === "crouchRun" ||
+    animation === "crouchRunBack"
+  );
+}
+
+function applyVerticalJumpControl(player: SimPlayer): void {
+  if (player.onGround) {
+    if (player.legsAnimation !== "jump") {
+      applyLegsAnimation(player, "jump", 1);
+    }
+    if (player.legsFrame === SOLDAT_ANIMATION_DEFS[player.legsAnimation].frames) {
+      applyLegsAnimation(player, "stand", 1);
+    }
+  }
+
+  if (player.legsAnimation === "jump") {
+    if (player.legsFrame > 8 && player.legsFrame < 15) {
+      player.forceY = soldatSingle(-SOLDAT_JUMP_SPEED);
+    }
+    if (player.legsFrame === SOLDAT_ANIMATION_DEFS.jump.frames) {
+      applyLegsAnimation(player, "fall", 1);
+    }
+  }
+}
+
+function applyLegsAnimation(
+  player: SimPlayer,
+  animation: SoldatAnimationName,
+  frame: number,
+): void {
+  if (player.legsAnimation === "prone" || player.legsAnimation === "proneMove") {
+    return;
+  }
+  setAnimation(player, "legs", animation, frame);
+}
+
+function isRollingAnimation(animation: SoldatAnimationName): boolean {
+  return animation === "roll" || animation === "rollBack";
+}
+
+function synchronizeRollAnimations(player: SimPlayer): void {
+  if (player.legsAnimation === "roll" && player.bodyAnimation !== "roll") {
+    setAnimation(player, "body", "roll", 1);
+  }
+  if (player.bodyAnimation === "roll" && player.legsAnimation !== "roll") {
+    applyLegsAnimation(player, "roll", 1);
+  }
+  if (player.legsAnimation === "rollBack" && player.bodyAnimation !== "rollBack") {
+    setAnimation(player, "body", "rollBack", 1);
+  }
+  if (player.bodyAnimation === "rollBack" && player.legsAnimation !== "rollBack") {
+    applyLegsAnimation(player, "rollBack", 1);
+  }
+  if (
+    isRollingAnimation(player.bodyAnimation) &&
+    player.legsFrame !== player.bodyFrame
+  ) {
+    const frame = Math.max(player.legsFrame, player.bodyFrame);
+    player.legsFrame = frame;
+    player.bodyFrame = frame;
+  }
+}
+
+function finishRollIfComplete(player: SimPlayer, direction: -1 | 1): void {
+  if (
+    !isRollingAnimation(player.bodyAnimation) ||
+    player.bodyFrame !== SOLDAT_ANIMATION_DEFS[player.bodyAnimation].frames
+  ) {
+    return;
+  }
+
+  const completedRoll = player.bodyAnimation;
+  const movingSideways = player.input.left || player.input.right;
+  if (player.onGround) {
+    if (player.input.down) {
+      if (movingSideways) {
+        applyLegsAnimation(
+          player,
+          completedRoll === "roll" ? "crouchRun" : "crouchRunBack",
+          1,
+        );
+      } else {
+        applyLegsAnimation(player, "crouch", 15);
+      }
+    }
+  } else if (completedRoll === "rollBack" && player.input.jump) {
+    if (movingSideways) {
+      const forward = (direction === 1) !== player.input.left;
+      applyLegsAnimation(player, forward ? "run" : "runBack", 1);
+    } else {
+      applyLegsAnimation(player, "fall", 1);
+    }
+  } else if (player.input.down) {
+    if (movingSideways) {
+      applyLegsAnimation(
+        player,
+        completedRoll === "roll" ? "crouchRun" : "crouchRunBack",
+        1,
+      );
+    } else {
+      applyLegsAnimation(player, "crouch", 15);
+    }
+  }
+  setAnimation(player, "body", "stand", 1);
+}
+
+function rechargeSoldatJets(player: SimPlayer, map: PmsMap): void {
+  if (player.input.jet) {
+    return;
+  }
+  const limit = jetFuelLimitForMap(map);
+  if (player.jetFuel >= limit) {
+    return;
+  }
+  if (player.onGround || (player.simulationTick ?? 0) % 2 === 0) {
+    player.jetFuel = Math.min(limit, player.jetFuel + 1);
+  }
+}
+
+function setAnimation(
+  player: SimPlayer,
+  part: "legs" | "body",
+  animation: SoldatAnimationName,
+  frame: number,
+): void {
+  const safeFrame = clamp(frame, 1, SOLDAT_ANIMATION_DEFS[animation].frames);
+  if (part === "legs") {
+    if (player.legsAnimation === animation) {
+      return;
+    }
+    player.legsAnimation = animation;
+    player.legsFrame = safeFrame;
+    player.legsFrameTick = 0;
+    return;
+  }
+  if (player.bodyAnimation === animation) {
+    return;
+  }
+  player.bodyAnimation = animation;
+  player.bodyFrame = safeFrame;
+  player.bodyFrameTick = 0;
+}
+
+function advanceSoldatAnimations(player: SimPlayer): void {
+  // Animations.pas advances once per game tick. Final-frame transitions belong
+  // to Control and therefore happen on the following tick, before this advance.
+  advanceAnimation(player, "legs", 1);
+  advanceAnimation(player, "body", 1);
+}
+
+function advanceAnimation(player: SimPlayer, part: "legs" | "body", tickScale: number): void {
+  const animation = part === "legs" ? player.legsAnimation : player.bodyAnimation;
+  const def = SOLDAT_ANIMATION_DEFS[animation];
+  let frame = part === "legs" ? player.legsFrame : player.bodyFrame;
+  let frameTick = (part === "legs" ? player.legsFrameTick : player.bodyFrameTick) + tickScale;
+  while (frameTick >= def.speed) {
+    frameTick -= def.speed;
+    frame += 1;
+    if (frame > def.frames) {
+      frame = def.loop ? 1 : def.frames;
+      if (!def.loop) {
+        frameTick = 0;
+        break;
+      }
+    }
+  }
+  if (part === "legs") {
+    player.legsFrame = frame;
+    player.legsFrameTick = frameTick;
+  } else {
+    player.bodyFrame = frame;
+    player.bodyFrameTick = frameTick;
+  }
 }
 
 export function switchWeapon(
@@ -437,6 +1268,9 @@ export function spawnProjectile(
   id: number,
   owner: SimPlayer,
   weapon: WeaponDefinition,
+  animations: GostekAnimationLibrary,
+  map: PmsMap,
+  fireId = 0,
 ): SimProjectile[] {
   if (owner.fireCooldown > 0 || owner.reloadTimer > 0 || owner.health <= 0) {
     return [];
@@ -448,13 +1282,19 @@ export function spawnProjectile(
     return [];
   }
 
-  const aim = aimDirectionForPlayer(owner);
+  const fireGeometry = playerFireGeometry(
+    owner,
+    animations,
+    map,
+    weapon.bulletStyle === 11 ? "hands" : "cursor",
+  );
+  const aim = fireGeometry.direction;
   const pellets = weapon.bulletStyle === 3 ? 6 : 1;
   const projectiles: SimProjectile[] = [];
   const spread = weapon.bulletSpread + movementSpread(owner, weapon);
-  const speed = weapon.speed * 60;
   const baseDamage = damageToHealth(weapon) / Math.sqrt(pellets);
-  const origin = fireOriginForPlayer(owner, weapon.name);
+  const sourceVelocityX = owner.fireVelocityX ?? owner.vx;
+  const sourceVelocityY = owner.fireVelocityY ?? owner.vy;
 
   owner.fireCooldown = fireIntervalSeconds(weapon);
   owner.ammoByWeapon[weapon.index] = Math.max(0, ammoInClip - 1);
@@ -463,19 +1303,38 @@ export function spawnProjectile(
   }
 
   for (let i = 0; i < pellets; i += 1) {
-    const angle = Math.atan2(aim.y, aim.x) + (Math.random() - 0.5) * spread;
+    const random =
+      fireId > 0 ? deterministicShotRandom(owner.id, fireId, i) : Math.random();
+    const angle = Math.atan2(aim.y, aim.x) + (random - 0.5) * spread;
     const sx = Math.cos(angle);
     const sy = Math.sin(angle);
+    const velocityTickX = soldatSingle(
+      sx * weapon.speed + webVelocityToSoldat(sourceVelocityX) * weapon.inheritedVelocity,
+    );
+    const velocityTickY = soldatSingle(
+      sy * weapon.speed + webVelocityToSoldat(sourceVelocityY) * weapon.inheritedVelocity,
+    );
+    // TSprite.Fire advances these two weapon bodies before CreateBullet; flame
+    // receives one further velocity offset inside CreateBullet itself.
+    const originVelocityScale =
+      weapon.name === "Flamer" ? 3 : weapon.name === "Chainsaw" ? 2 : 0;
+    const origin = soldatVector(
+      fireGeometry.origin.x + velocityTickX * originVelocityScale,
+      fireGeometry.origin.y + velocityTickY * originVelocityScale,
+    );
     const style = projectileStyle(weapon);
     projectiles.push({
       id: id + i,
       ownerId: owner.id,
+      fireId,
+      pelletIndex: i,
       x: origin.x,
       y: origin.y,
-      previousX: origin.x - sx * 4,
-      previousY: origin.y - sy * 4,
-      vx: owner.vx * weapon.inheritedVelocity + sx * speed,
-      vy: owner.vy * weapon.inheritedVelocity + sy * speed,
+      // ParticleSystem.CreatePart initializes OldPos to Start.
+      previousX: origin.x,
+      previousY: origin.y,
+      vx: soldatVelocityToWeb(velocityTickX),
+      vy: soldatVelocityToWeb(velocityTickY),
       ttl: style.ttl,
       gravityScale: style.gravityScale,
       radius: style.radius,
@@ -498,10 +1357,24 @@ export function spawnProjectile(
   return projectiles;
 }
 
+/** Same networking seed on the predicting client and authoritative server. */
+function deterministicShotRandom(ownerId: string, fireId: number, pelletIndex: number): number {
+  let hash = 0x811c9dc5;
+  const seed = `${ownerId}:${fireId}:${pelletIndex}`;
+  for (let index = 0; index < seed.length; index += 1) {
+    hash ^= seed.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  hash ^= hash >>> 16;
+  hash = Math.imul(hash, 0x7feb352d);
+  hash ^= hash >>> 15;
+  return (hash >>> 0) / 0x1_0000_0000;
+}
+
 export function damagePlayersFromProjectile(
   projectile: SimProjectile,
   players: Iterable<SimPlayer>,
-  map: PmsMap,
+  _map: PmsMap,
 ): ProjectileHit | undefined {
   for (const player of players) {
     if (player.id === projectile.ownerId || player.health <= 0) {
@@ -522,14 +1395,13 @@ export function damagePlayersFromProjectile(
       : 1;
     player.health -= projectile.damage * falloff;
     if (player.health <= 0) {
-      player.deaths += 1;
+      beginPlayerDeath(player);
       const hit: ProjectileHit = {
         playerId: player.id,
         killed: true,
         x: player.x,
         y: player.y + PLAYER_HIT_CENTER_Y,
       };
-      respawnPlayer(player, map);
       return hit;
     }
     return {
@@ -540,6 +1412,12 @@ export function damagePlayersFromProjectile(
     };
   }
   return undefined;
+}
+
+function beginPlayerDeath(player: SimPlayer): void {
+  player.health = 0;
+  player.deaths += 1;
+  player.respawnCounter = SOLDAT_RESPAWN_TICKS;
 }
 
 export function ammoInClip(player: SimPlayer, weapon: WeaponDefinition): number {
@@ -653,302 +1531,633 @@ function projectileStyle(weapon: WeaponDefinition): {
   }
 }
 
-function chooseSpawn(map: PmsMap): Vec2 {
+function chooseSpawn(map: PmsMap): Vec2 | undefined {
   const active = map.spawnpoints.filter((spawn) => spawn.active);
-  const pool = active.length > 0 ? active : map.spawnpoints;
+  // Things.pas RandomizeStart(Start, Team): neutral players request team 0;
+  // only when that exact active pool is empty does native use all active
+  // spawnpoints. Inactive spawnpoints never enter either pool.
+  const neutral = active.filter((spawn) => spawn.team === 0);
+  const pool = neutral.length > 0 ? neutral : active;
   if (pool.length > 0) {
     return pool[Math.floor(Math.random() * pool.length)];
   }
-  return {
-    x: (map.bounds.minX + map.bounds.maxX) / 2,
-    y: map.bounds.minY + 100,
-  };
+  // RandomizeStart initializes Start to (0, 0) before collecting spawns.
+  return undefined;
 }
 
 function randomizedSpawn(map: PmsMap): Vec2 {
   const spawn = chooseSpawn(map);
+  if (!spawn) {
+    return { x: 0, y: 0 };
+  }
   return {
-    x: spawn.x - 4 + Math.floor(Math.random() * 8),
-    y: spawn.y - 4 + Math.floor(Math.random() * 4),
+    x: soldatSingle(spawn.x - 4 + Math.floor(Math.random() * 8)),
+    y: soldatSingle(spawn.y - 4 + Math.floor(Math.random() * 4)),
   };
 }
 
-type MapCorrection = Vec2 & {
-  polygonType: number;
+type SoldatCollisionState = {
+  oldPosition: Vec2;
+  velocity: Vec2;
 };
 
-type GroundContact = {
-  nx: number;
-  ny: number;
+type SoldatCollisionHit = {
   polygonType: number;
+  /** Outward-facing normal retained for the web snapshot API. */
+  normal: Vec2;
 };
 
-function resolvePlayerCollision(player: SimPlayer, map: PmsMap): void {
-  let groundContact: GroundContact | undefined;
+type SoldatPolygonData = {
+  normals: [Vec2, Vec2, Vec2];
+  bounciness: number;
+};
 
-  const recordGroundContact = (
-    contact: { grounded: boolean; nx: number; ny: number; polygonType: number } | undefined,
-  ): void => {
-    if (!contact?.grounded) {
-      return;
-    }
-    if (!groundContact || contact.ny < groundContact.ny) {
-      groundContact = {
-        nx: contact.nx,
-        ny: contact.ny,
-        polygonType: contact.polygonType,
-      };
-    }
+const soldatPolygonDataCache = new WeakMap<PmsPolygon, SoldatPolygonData>();
+
+function resolveSoldatPlayerMapCollision(
+  player: SimPlayer,
+  map: PmsMap,
+  oldPosition: Vec2,
+): void {
+  const state: SoldatCollisionState = {
+    oldPosition: soldatVector(oldPosition.x, oldPosition.y),
+    velocity: soldatVector(
+      webVelocityToSoldat(player.vx),
+      webVelocityToSoldat(player.vy),
+    ),
   };
 
-  for (let iteration = 0; iteration < 3; iteration += 1) {
-    for (const probe of PLAYER_COLLISION_POINTS) {
-      if (
-        probe.area === 1 &&
-        player.vy >= 0 &&
-        Math.abs(player.vx) < PLAYER_HEAD_COLLISION_SPEED
-      ) {
-        continue;
-      }
-      const correction = playerPointMapCorrection(player, map, probe.x, probe.y);
-      if (!correction) {
-        continue;
-      }
-      const contact = applyPlayerCorrection(player, correction, probe.area === 0);
-      recordGroundContact(contact);
-    }
+  // Sprites.pas:819-870. Calls are intentionally not combined: the first foot
+  // collision suppresses the second one, while head, radius, and vertex probes
+  // retain their native ordering and side effects.
+  soldatCheckMapCollision(player, map, state, player.x - 3.5, player.y - 12, 1);
+  soldatCheckMapCollision(player, map, state, player.x + 3.5, player.y - 12, 1);
 
-    const bodyCorrection = playerCircleMapCorrection(
+  let bodyY = 0;
+  let armS = 0;
+  if (player.input.left !== player.input.right) {
+    if (player.input.left !== ((player.direction ?? 1) === 1)) {
+      armS = 0.25;
+    } else {
+      bodyY = 0.25;
+    }
+  }
+  if (
+    bodyY === 0 &&
+    soldatRayPointCollision(map, { x: player.x + 2, y: player.y + 1.9 })
+  ) {
+    bodyY = 0.25;
+  }
+  if (
+    armS === 0 &&
+    soldatRayPointCollision(map, { x: player.x - 2, y: player.y + 1.9 })
+  ) {
+    armS = 0.25;
+  }
+
+  let groundHit = soldatCheckMapCollision(
+    player,
+    map,
+    state,
+    player.x + 2,
+    player.y + 2 - bodyY,
+    0,
+  );
+  if (!groundHit) {
+    groundHit = soldatCheckMapCollision(
       player,
       map,
+      state,
+      player.x - 2,
+      player.y + 2 - armS,
       0,
-      PLAYER_MAP_BODY_Y,
-      PLAYER_MAP_RADIUS,
     );
-    if (bodyCorrection) {
-      const contact = applyPlayerCorrection(player, bodyCorrection, true);
-      recordGroundContact(contact);
-    }
-
-    const vertexCorrection = playerCircleMapCorrection(player, map, 0, 0, PLAYER_MAP_RADIUS);
-    if (vertexCorrection) {
-      const contact = applyPlayerCorrection(player, vertexCorrection, true);
-      recordGroundContact(contact);
-    }
   }
 
-  if (!groundContact && player.vy >= -60) {
-    const snap = groundSnap(player, map, PLAYER_GROUND_SNAP_DISTANCE);
-    if (snap) {
-      player.x += snap.x;
-      player.y += snap.y;
-      const intoSurface = player.vx * snap.nx + player.vy * snap.ny;
-      if (intoSurface < 0) {
-        player.vx -= intoSurface * snap.nx;
-        player.vy -= intoSurface * snap.ny;
-      }
-      groundContact = { nx: snap.nx, ny: snap.ny, polygonType: snap.polygonType };
-    }
-  }
+  const radiusHit = soldatCheckRadiusMapCollision(
+    player,
+    map,
+    state,
+    player.x,
+    player.y - 1,
+    groundHit !== undefined,
+  );
+  const vertexHit = soldatCheckMapVerticesCollision(
+    player,
+    map,
+    player.x,
+    player.y,
+    SOLDAT_SPRITE_COLLISION_RADIUS,
+    groundHit !== undefined || radiusHit !== undefined,
+  );
 
-  player.onGround = groundContact !== undefined;
-  player.groundNormalX = groundContact?.nx ?? 0;
-  player.groundNormalY = groundContact?.ny ?? -1;
-  player.groundPolyType = groundContact?.polygonType ?? POLY_TYPE_NORMAL;
+  const contact = groundHit ?? vertexHit;
+  player.onGround = contact !== undefined;
+  player.groundNormalX = contact?.normal.x ?? 0;
+  player.groundNormalY = contact?.normal.y ?? -1;
+  player.groundPolyType = contact?.polygonType ?? POLY_TYPE_NORMAL;
+  player.vx = soldatVelocityToWeb(state.velocity.x);
+  player.vy = soldatVelocityToWeb(state.velocity.y);
 }
 
-function groundSnap(
+function soldatCheckMapCollision(
   player: SimPlayer,
   map: PmsMap,
-  distance: number,
-): { x: number; y: number; nx: number; ny: number; polygonType: number } | undefined {
-  let best:
-    | { x: number; y: number; nx: number; ny: number; polygonType: number; score: number }
-    | undefined;
-  const footProbes = [
-    { x: 2, y: 2 },
-    { x: -2, y: 2 },
-  ];
+  state: SoldatCollisionState,
+  x: number,
+  y: number,
+  area: 0 | 1,
+): SoldatCollisionHit | undefined {
+  const sample = soldatVector(x, y);
+  const testPosition = soldatVector(
+    sample.x + state.velocity.x,
+    sample.y + state.velocity.y,
+  );
 
-  for (const foot of footProbes) {
-    const probe = { x: player.x + foot.x, y: player.y + foot.y + distance };
-    for (const polygon of map.polygons) {
-      if (!collidesWithPlayer(polygon.type)) {
-        continue;
-      }
-      if (!pointNearBounds(probe.x, probe.y, polygon, 0)) {
-        continue;
-      }
-      const correction = pointTriangleCorrection(probe, polygon);
-      if (!correction) {
-        continue;
-      }
-      const length = Math.hypot(correction.x, correction.y) || 1;
-      const nx = correction.x / length;
-      const ny = correction.y / length;
-      if (ny >= -0.38) {
-        continue;
-      }
-      const snapX = correction.x;
-      const snapY = distance + correction.y;
-      if (snapY < -0.5 || snapY > distance + 0.5) {
-        continue;
-      }
-      const score = Math.abs(snapY) + Math.abs(snapX) * 0.2;
-      if (!best || score < best.score) {
-        best = { x: snapX, y: snapY, nx, ny, polygonType: polygon.type, score };
-      }
+  for (const polygon of soldatSectorPolygons(map, testPosition, true)) {
+    if (!soldatNeutralPlayerCollides(polygon.type) || !soldatPointInPolygon(testPosition, polygon)) {
+      continue;
     }
-  }
 
-  return best;
+    const data = soldatPolygonData(polygon);
+    const closest = soldatClosestPerpendicularWithData(polygon, data, testPosition);
+    const step = closest.normal;
+    // Sprites.pas normalizes the cached map perpendicular a second time after
+    // copying it to Step. Preserve that binary32 path rather than assuming the
+    // cached vector remains exactly unit length.
+    let perpendicular = scaleVector(soldatNormalize(step), closest.distance);
+    const speed = vectorLength(state.velocity);
+    if (vectorLength(perpendicular) > speed) {
+      perpendicular = scaleVector(soldatNormalize(perpendicular), speed);
+    }
+
+    if (
+      area === 0 ||
+      (area === 1 &&
+        (state.velocity.y < 0 ||
+          state.velocity.x > SOLDAT_SLIDE_LIMIT ||
+          state.velocity.x < -SOLDAT_SLIDE_LIMIT))
+    ) {
+      state.oldPosition = soldatVector(player.x, player.y);
+      const correctedPosition = soldatSubtract(
+        soldatVector(player.x, player.y),
+        perpendicular,
+      );
+      player.x = correctedPosition.x;
+      player.y = correctedPosition.y;
+
+      if (polygon.type === POLY_TYPE_BOUNCY) {
+        perpendicular = scaleVector(
+          soldatNormalize(perpendicular),
+          data.bounciness * speed,
+        );
+      }
+      state.velocity = soldatSubtract(state.velocity, perpendicular);
+    }
+
+    if (area === 0) {
+      soldatApplyFootSurfaceResponse(player, state, step, polygon.type);
+    }
+
+    return {
+      polygonType: polygon.type,
+      normal: soldatVector(-step.x, -step.y),
+    };
+  }
+  return undefined;
 }
 
-function playerPointMapCorrection(
+function soldatApplyFootSurfaceResponse(
   player: SimPlayer,
-  map: PmsMap,
-  offsetX: number,
-  offsetY: number,
-): MapCorrection | undefined {
-  const point = { x: player.x + offsetX, y: player.y + offsetY };
-  let best: { correction: MapCorrection; length: number } | undefined;
-  for (const polygon of map.polygons) {
-    if (!collidesWithPlayer(polygon.type)) {
-      continue;
-    }
-    if (!pointNearBounds(point.x, point.y, polygon, 0)) {
-      continue;
-    }
-    const correction = pointTriangleCorrection(point, polygon);
-    if (!correction) {
-      continue;
-    }
-    const length = Math.hypot(correction.x, correction.y);
-    if (!best || length < best.length) {
-      best = { correction: { ...correction, polygonType: polygon.type }, length };
-    }
-  }
-  return best?.correction;
-}
-
-function playerCircleMapCorrection(
-  player: SimPlayer,
-  map: PmsMap,
-  offsetX: number,
-  offsetY: number,
-  radius: number,
-): MapCorrection | undefined {
-  const center = { x: player.x + offsetX, y: player.y + offsetY };
-  let best: { correction: MapCorrection; length: number } | undefined;
-  for (const polygon of map.polygons) {
-    if (!collidesWithPlayer(polygon.type)) {
-      continue;
-    }
-    if (!circleNearBounds(center.x, center.y, radius, polygon)) {
-      continue;
-    }
-    const correction = circleTriangleCorrection(center, radius, polygon);
-    if (!correction) {
-      continue;
-    }
-    const length = Math.hypot(correction.x, correction.y);
-    if (!best || length < best.length) {
-      best = { correction: { ...correction, polygonType: polygon.type }, length };
-    }
-  }
-  return best?.correction;
-}
-
-function applyPlayerCorrection(
-  player: SimPlayer,
-  correction: MapCorrection,
-  canGround: boolean,
-): { grounded: boolean; nx: number; ny: number; polygonType: number } | undefined {
-  player.x += correction.x;
-  player.y += correction.y;
-
-  const length = Math.hypot(correction.x, correction.y) || 1;
-  const nx = correction.x / length;
-  const ny = correction.y / length;
-  const intoSurface = player.vx * nx + player.vy * ny;
-  if (intoSurface < 0) {
-    player.vx -= intoSurface * nx;
-    player.vy -= intoSurface * ny;
-  }
-  return { grounded: canGround && ny < -0.38, nx, ny, polygonType: correction.polygonType };
-}
-
-function stabilizeIdleGroundContact(
-  player: SimPlayer,
-  startX: number,
-  startY: number,
-  startedOnGround: boolean,
-  horizontal: number,
-  dt: number,
+  state: SoldatCollisionState,
+  step: Vec2,
+  polygonType: number,
 ): void {
-  if (
-    !startedOnGround ||
-    !player.onGround ||
-    horizontal !== 0 ||
-    player.input.jump ||
-    player.input.jet ||
-    player.groundPolyType === POLY_TYPE_ICE ||
-    player.groundPolyType === POLY_TYPE_BOUNCY
-  ) {
+  const stationaryAnimation =
+    player.legsAnimation === "stand" ||
+    player.legsAnimation === "crouch" ||
+    player.legsAnimation === "prone" ||
+    player.legsAnimation === "proneMove" ||
+    player.legsAnimation === "getUp" ||
+    player.legsAnimation === "fall";
+
+  if (stationaryAnimation) {
+    if (
+      state.velocity.x < SOLDAT_SLIDE_LIMIT &&
+      state.velocity.x > -SOLDAT_SLIDE_LIMIT &&
+      step.y > SOLDAT_SLIDE_LIMIT
+    ) {
+      player.x = state.oldPosition.x;
+      player.y = state.oldPosition.y;
+      player.forceY = soldatSingle((player.forceY ?? 0) - SOLDAT_GRAVITY_TICK);
+    }
+
+    if (
+      step.y > SOLDAT_SLIDE_LIMIT &&
+      polygonType !== POLY_TYPE_ICE &&
+      polygonType !== POLY_TYPE_BOUNCY
+    ) {
+      if (
+        player.legsAnimation === "stand" ||
+        player.legsAnimation === "fall" ||
+        player.legsAnimation === "crouch"
+      ) {
+        state.velocity.x = soldatSingle(state.velocity.x * STAND_SURFACE_COEF_X);
+        state.velocity.y = soldatSingle(state.velocity.y * STAND_SURFACE_COEF_Y);
+        player.forceX = soldatSingle((player.forceX ?? 0) - state.velocity.x);
+      } else if (player.legsAnimation === "prone") {
+        if (player.legsFrame > 24) {
+          if (!(player.input.down && (player.input.left || player.input.right))) {
+            state.velocity.x = soldatSingle(state.velocity.x * STAND_SURFACE_COEF_X);
+            state.velocity.y = soldatSingle(state.velocity.y * STAND_SURFACE_COEF_Y);
+            player.forceX = soldatSingle((player.forceX ?? 0) - state.velocity.x);
+          }
+        } else {
+          state.velocity.x = soldatSingle(state.velocity.x * SURFACE_COEF_X);
+          state.velocity.y = soldatSingle(state.velocity.y * SURFACE_COEF_Y);
+        }
+      } else if (player.legsAnimation === "getUp") {
+        state.velocity.x = soldatSingle(state.velocity.x * SURFACE_COEF_X);
+        state.velocity.y = soldatSingle(state.velocity.y * SURFACE_COEF_Y);
+      } else if (player.legsAnimation === "proneMove") {
+        state.velocity.x = soldatSingle(state.velocity.x * STAND_SURFACE_COEF_X);
+        state.velocity.y = soldatSingle(state.velocity.y * STAND_SURFACE_COEF_Y);
+      }
+    }
     return;
   }
 
-  const tangentX = -player.groundNormalY;
-  const tangentY = player.groundNormalX;
-  const tangentSpeed = player.vx * tangentX + player.vy * tangentY;
-  const normalSpeed = player.vx * player.groundNormalX + player.vy * player.groundNormalY;
-  const tangentDisplacement = (player.x - startX) * tangentX + (player.y - startY) * tangentY;
-
-  if (
-    Math.abs(tangentSpeed) <= GROUND_IDLE_TANGENT_STOP_SPEED &&
-    Math.abs(tangentDisplacement) <= GROUND_IDLE_TANGENT_LOCK_DISPLACEMENT
-  ) {
-    player.x -= tangentX * tangentDisplacement;
-    player.y -= tangentY * tangentDisplacement;
-    player.vx = 0;
-    player.vy = 0;
-    return;
+  if (player.legsAnimation === "crouchRun" || player.legsAnimation === "crouchRunBack") {
+    state.velocity.x = soldatSingle(state.velocity.x * CROUCH_MOVE_SURFACE_COEF_X);
+    state.velocity.y = soldatSingle(state.velocity.y * CROUCH_MOVE_SURFACE_COEF_Y);
+  } else {
+    state.velocity.x = soldatSingle(state.velocity.x * SURFACE_COEF_X);
+    state.velocity.y = soldatSingle(state.velocity.y * SURFACE_COEF_Y);
   }
-
-  const damping = Math.max(0, 1 - GROUND_IDLE_TANGENT_DAMPING * dt);
-  const dampedTangentSpeed = tangentSpeed * damping;
-  const outwardNormalSpeed = Math.max(0, normalSpeed);
-  player.vx = tangentX * dampedTangentSpeed + player.groundNormalX * outwardNormalSpeed;
-  player.vy = tangentY * dampedTangentSpeed + player.groundNormalY * outwardNormalSpeed;
 }
 
-function pointTriangleCorrection(point: Vec2, polygon: PmsPolygon): Vec2 | undefined {
-  if (!pointInTriangle(point, polygon)) {
-    return undefined;
+function soldatCheckRadiusMapCollision(
+  player: SimPlayer,
+  map: PmsMap,
+  state: SoldatCollisionState,
+  x: number,
+  y: number,
+  _hasCollided: boolean,
+): SoldatCollisionHit | undefined {
+  let samplePosition = soldatVector(x, y - 3);
+  let detailAccuracy = Math.trunc(vectorLength(state.velocity));
+  if (detailAccuracy === 0) {
+    detailAccuracy = 1;
   }
+  const sampleStep = scaleVector(state.velocity, 1 / detailAccuracy);
 
-  const vertices = polygon.vertices;
-  let closest: Vec2 = vertices[0];
-  let closestDistance = Number.POSITIVE_INFINITY;
+  for (let z = 0; z < detailAccuracy; z += 1) {
+    samplePosition = soldatAdd(samplePosition, sampleStep);
 
-  for (let i = 0; i < 3; i += 1) {
-    const a = vertices[i];
-    const b = vertices[(i + 1) % 3];
-    const candidate = closestPointOnSegment(point, a, b);
-    const distance = squaredDistance(point, candidate);
-    if (distance < closestDistance) {
-      closestDistance = distance;
-      closest = candidate;
+    for (const polygon of soldatSectorPolygons(map, samplePosition, true)) {
+      if (!soldatNeutralPlayerCollides(polygon.type)) {
+        continue;
+      }
+      const data = soldatPolygonData(polygon);
+      for (const normal of data.normals) {
+        const edgeTestPosition = soldatVector(
+          samplePosition.x - normal.x * SOLDAT_SPRITE_COLLISION_RADIUS,
+          samplePosition.y - normal.y * SOLDAT_SPRITE_COLLISION_RADIUS,
+        );
+        if (!soldatPointInPolygonEdges(edgeTestPosition, polygon, data)) {
+          continue;
+        }
+
+        const closest = soldatClosestPerpendicularWithData(polygon, data, samplePosition);
+        const [edgeStart, edgeEnd] = soldatPolygonEdge(polygon, closest.edge);
+        const distance = soldatPointLineDistance(edgeStart, edgeEnd, edgeTestPosition);
+        const perpendicular = scaleVector(closest.normal, distance);
+
+        player.x = state.oldPosition.x;
+        player.y = state.oldPosition.y;
+        state.velocity = soldatSubtract(
+          soldatVector(player.forceX ?? 0, player.forceY ?? 0),
+          perpendicular,
+        );
+        return {
+          polygonType: polygon.type,
+          normal: soldatVector(-closest.normal.x, -closest.normal.y),
+        };
+      }
     }
   }
+  return undefined;
+}
 
-  const dx = closest.x - point.x;
-  const dy = closest.y - point.y;
-  const length = Math.hypot(dx, dy) || 1;
-  return {
-    x: (dx / length) * (Math.sqrt(closestDistance) + 0.02),
-    y: (dy / length) * (Math.sqrt(closestDistance) + 0.02),
+function soldatCheckMapVerticesCollision(
+  player: SimPlayer,
+  map: PmsMap,
+  x: number,
+  y: number,
+  radius: number,
+  _hasCollided: boolean,
+): SoldatCollisionHit | undefined {
+  const position = soldatVector(x, y);
+  for (const polygon of soldatSectorPolygons(map, position, true)) {
+    if (!soldatNeutralPlayerCollides(polygon.type)) {
+      continue;
+    }
+    for (const vertex of polygon.vertices) {
+      const distance = vectorLength(
+        soldatSubtract(soldatVector(vertex.x, vertex.y), position),
+      );
+      if (distance >= radius) {
+        continue;
+      }
+      const direction = soldatNormalize(
+        soldatVector(position.x - vertex.x, position.y - vertex.y),
+      );
+      const correctedPosition = soldatAdd(
+        soldatVector(player.x, player.y),
+        direction,
+      );
+      player.x = correctedPosition.x;
+      player.y = correctedPosition.y;
+      return { polygonType: polygon.type, normal: direction };
+    }
+  }
+  return undefined;
+}
+
+function soldatRayPointCollision(map: PmsMap, position: Vec2): boolean {
+  const rayPosition = soldatVector(position.x, position.y);
+  for (const polygon of soldatSectorPolygons(map, rayPosition, false)) {
+    if (soldatNeutralRayCollides(polygon.type) && soldatPointInPolygon(rayPosition, polygon)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function soldatSectorPolygons(
+  map: PmsMap,
+  position: Vec2,
+  strictMapBounds: boolean,
+): PmsPolygon[] {
+  if (map.sectorsDivision === 0 || map.sectors.length === 0) {
+    return [];
+  }
+  const sectorX = soldatRound(position.x / map.sectorsDivision);
+  const sectorY = soldatRound(position.y / map.sectorsDivision);
+  if (
+    strictMapBounds &&
+    !(
+      sectorX > -map.sectorsNum &&
+      sectorX < map.sectorsNum &&
+      sectorY > -map.sectorsNum &&
+      sectorY < map.sectorsNum
+    )
+  ) {
+    return [];
+  }
+  const sector = sectorAt(map, sectorX, sectorY);
+  if (!sector) {
+    return [];
+  }
+  const polygons: PmsPolygon[] = [];
+  for (const polygonNumber of sector.polygons) {
+    const polygon = map.polygons[polygonNumber - 1];
+    if (polygon) {
+      polygons.push(polygon);
+    }
+  }
+  return polygons;
+}
+
+function soldatNeutralPlayerCollides(polygonType: number): boolean {
+  // SimPlayer currently has no native team/flag/background state. This mirrors
+  // a team-neutral, non-flagger player and preserves the port's pass-through
+  // handling for both background polygon kinds.
+  return !(
+    polygonType === POLY_TYPE_ONLY_BULLETS ||
+    polygonType === POLY_TYPE_DOESNT ||
+    (polygonType >= 10 && polygonType <= 17) ||
+    polygonType === 21 ||
+    polygonType === 23 ||
+    polygonType === POLY_TYPE_BACKGROUND ||
+    polygonType === POLY_TYPE_BACKGROUND_TRANSITION
+  );
+}
+
+function soldatNeutralRayCollides(polygonType: number): boolean {
+  // RayCast defaults used by the native leg adjustment are Bullet=true and
+  // Player=false, so only-bullets participates while only-player does not.
+  return !(
+    polygonType === 2 ||
+    polygonType === POLY_TYPE_DOESNT ||
+    (polygonType >= 10 && polygonType <= 17) ||
+    (polygonType >= 21 && polygonType <= 25)
+  );
+}
+
+function soldatPolygonData(polygon: PmsPolygon): SoldatPolygonData {
+  const cached = soldatPolygonDataCache.get(polygon);
+  if (cached) {
+    return cached;
+  }
+  const data: SoldatPolygonData = {
+    normals: [
+      soldatNormalize(polygon.normals[0]),
+      soldatNormalize(polygon.normals[1]),
+      soldatNormalize(polygon.normals[2]),
+    ],
+    bounciness: vectorLength(
+      soldatVector(polygon.normals[2].x, polygon.normals[2].y),
+    ),
   };
+  soldatPolygonDataCache.set(polygon, data);
+  return data;
+}
+
+function soldatPointInPolygon(point: Vec2, polygon: PmsPolygon): boolean {
+  const nativePoint = soldatVector(point.x, point.y);
+  const [rawA, rawB, rawC] = polygon.vertices;
+  const a = soldatVector(rawA.x, rawA.y);
+  const b = soldatVector(rawB.x, rawB.y);
+  const c = soldatVector(rawC.x, rawC.y);
+  // PointInPoly's ap_x/ap_y locals are declared Single. The determinant
+  // expressions are comparisons rather than stored particle state, so only
+  // those source assignment boundaries are rounded here.
+  const apX = soldatSingle(nativePoint.x - a.x);
+  const apY = soldatSingle(nativePoint.y - a.y);
+  const pAB = (b.x - a.x) * apY - (b.y - a.y) * apX > 0;
+  const pAC = (c.x - a.x) * apY - (c.y - a.y) * apX > 0;
+  if (pAC === pAB) {
+    return false;
+  }
+  return (
+    (c.x - b.x) * (nativePoint.y - b.y) -
+      (c.y - b.y) * (nativePoint.x - b.x) >
+      0
+  ) === pAB;
+}
+
+function soldatPointInPolygonEdges(
+  point: Vec2,
+  polygon: PmsPolygon,
+  data: SoldatPolygonData,
+): boolean {
+  const nativePoint = soldatVector(point.x, point.y);
+  for (let edge = 0; edge < 3; edge += 1) {
+    const vertex = polygon.vertices[edge];
+    const normal = data.normals[edge];
+    const offset = soldatVector(nativePoint.x - vertex.x, nativePoint.y - vertex.y);
+    const dot = soldatSingle(normal.x * offset.x + normal.y * offset.y);
+    if (dot < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Exact PolyMap.pas infinite-edge closest-perpendicular query. */
+export function soldatClosestPerpendicular(
+  polygon: PmsPolygon,
+  position: Vec2,
+): { normal: Vec2; distance: number; edge: 0 | 1 | 2 } {
+  return soldatClosestPerpendicularWithData(
+    polygon,
+    soldatPolygonData(polygon),
+    soldatVector(position.x, position.y),
+  );
+}
+
+function soldatClosestPerpendicularWithData(
+  polygon: PmsPolygon,
+  data: SoldatPolygonData,
+  position: Vec2,
+): { normal: Vec2; distance: number; edge: 0 | 1 | 2 } {
+  const distance1 = soldatPointLineDistance(
+    polygon.vertices[0],
+    polygon.vertices[1],
+    position,
+  );
+  const distance2 = soldatPointLineDistance(
+    polygon.vertices[1],
+    polygon.vertices[2],
+    position,
+  );
+  const distance3 = soldatPointLineDistance(
+    polygon.vertices[2],
+    polygon.vertices[0],
+    position,
+  );
+
+  let edge: 0 | 1 | 2 = 0;
+  let distance = distance1;
+  if (distance2 < distance1) {
+    edge = 1;
+    distance = distance2;
+  }
+  if (distance3 < distance2 && distance3 < distance1) {
+    edge = 2;
+    distance = distance3;
+  }
+  return { normal: data.normals[edge], distance, edge };
+}
+
+function soldatPolygonEdge(
+  polygon: PmsPolygon,
+  edge: 0 | 1 | 2,
+): [PmsPolygon["vertices"][number], PmsPolygon["vertices"][number]] {
+  return [polygon.vertices[edge], polygon.vertices[(edge + 1) % 3]];
+}
+
+function soldatPointLineDistance(start: Vec2, end: Vec2, point: Vec2): number {
+  const nativeStart = soldatVector(start.x, start.y);
+  const nativeEnd = soldatVector(end.x, end.y);
+  const nativePoint = soldatVector(point.x, point.y);
+  const dx = nativeEnd.x - nativeStart.x;
+  const dy = nativeEnd.y - nativeStart.y;
+  // Calc.pas declares U, X, Y and the function result as Single.
+  const u = soldatSingle(
+    ((nativePoint.x - nativeStart.x) * dx +
+      (nativePoint.y - nativeStart.y) * dy) /
+      (dx * dx + dy * dy),
+  );
+  const projectedX = soldatSingle(nativeStart.x + u * dx);
+  const projectedY = soldatSingle(nativeStart.y + u * dy);
+  return soldatSingle(
+    Math.sqrt(
+      (projectedX - nativePoint.x) * (projectedX - nativePoint.x) +
+        (projectedY - nativePoint.y) * (projectedY - nativePoint.y),
+    ),
+  );
+}
+
+function soldatNormalize(vector: Vec2): Vec2 {
+  const nativeVector = soldatVector(vector.x, vector.y);
+  const length = vectorLength(nativeVector);
+  if (length < 0.001) {
+    return { x: 0, y: 0 };
+  }
+  return soldatVector(nativeVector.x / length, nativeVector.y / length);
+}
+
+function vectorLength(vector: Vec2): number {
+  const nativeVector = soldatVector(vector.x, vector.y);
+  return soldatSingle(
+    Math.sqrt(
+      nativeVector.x * nativeVector.x + nativeVector.y * nativeVector.y,
+    ),
+  );
+}
+
+function scaleVector(vector: Vec2, scale: number): Vec2 {
+  const nativeVector = soldatVector(vector.x, vector.y);
+  const nativeScale = soldatSingle(scale);
+  return soldatVector(
+    nativeVector.x * nativeScale,
+    nativeVector.y * nativeScale,
+  );
+}
+
+function soldatVector(x: number, y: number): Vec2 {
+  return { x: soldatSingle(x), y: soldatSingle(y) };
+}
+
+function soldatAdd(left: Vec2, right: Vec2): Vec2 {
+  return soldatVector(left.x + right.x, left.y + right.y);
+}
+
+function soldatSubtract(left: Vec2, right: Vec2): Vec2 {
+  return soldatVector(left.x - right.x, left.y - right.y);
+}
+
+function soldatSingle(value: number): number {
+  return Math.fround(value);
+}
+
+function webVelocityToSoldat(value: number): number {
+  return soldatSingle(value / SOLDAT_VELOCITY_SCALE);
+}
+
+function soldatVelocityToWeb(value: number): number {
+  // Do not fround after scaling: the native value is the binary32 tick
+  // velocity. Pixels/second is only the web API's unit conversion.
+  return soldatSingle(value) * SOLDAT_VELOCITY_SCALE;
+}
+
+export function soldatRound(value: number): number {
+  const lower = Math.floor(value);
+  const fraction = value - lower;
+  if (fraction < 0.5) {
+    return lower;
+  }
+  if (fraction > 0.5) {
+    return lower + 1;
+  }
+  return lower % 2 === 0 ? lower : lower + 1;
+}
+
+/** Native Control.MouseAimX/Y are signed 16-bit integers. */
+export function soldatSmallInt(value: number): number {
+  return clamp(soldatRound(value), -32_768, 32_767);
 }
 
 function circleTriangleCorrection(
@@ -1000,10 +2209,6 @@ function pointNearBounds(x: number, y: number, polygon: PmsPolygon, padding: num
     y >= polygon.bounds.minY - padding &&
     y <= polygon.bounds.maxY + padding
   );
-}
-
-function circleNearBounds(x: number, y: number, radius: number, polygon: PmsPolygon): boolean {
-  return pointNearBounds(x, y, polygon, radius);
 }
 
 function playerHitCenter(player: SimPlayer): Vec2 {

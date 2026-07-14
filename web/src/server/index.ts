@@ -1,5 +1,10 @@
 import type { ServerWebSocket } from "bun";
-import type { MapListResponse, MapResponse, WeaponListResponse } from "../shared/protocol";
+import type {
+  MapListResponse,
+  MapResponse,
+  WeaponListResponse,
+  WebTransportConfigResponse,
+} from "../shared/protocol";
 import { DEFAULT_WEAPON_INDEX } from "../shared/weapons";
 import { DEFAULT_MAP, listMaps, loadMap, normalizeMapName } from "./maps";
 import { GameRoom } from "./room";
@@ -13,6 +18,16 @@ type SocketData = {
 const port = Number(Bun.env.PORT ?? 3000);
 const room = await GameRoom.create();
 room.start();
+const webTransportConfig: WebTransportConfigResponse = await maybeStartWebTransport(room, {
+  port: Number(Bun.env.WT_PORT ?? 4433),
+  path: Bun.env.WT_PATH,
+  certFile: Bun.env.WT_CERT_FILE,
+  keyFile: Bun.env.WT_KEY_FILE,
+  publicUrl: Bun.env.WT_PUBLIC_URL,
+  maxConnections: Bun.env.WT_MAX_CONNECTIONS
+    ? Number(Bun.env.WT_MAX_CONNECTIONS)
+    : undefined,
+});
 
 const server = Bun.serve<SocketData>({
   hostname: "0.0.0.0",
@@ -45,6 +60,10 @@ const server = Bun.serve<SocketData>({
       return json(response);
     }
 
+    if (url.pathname === "/api/transport") {
+      return json(webTransportConfig);
+    }
+
     if (url.pathname.startsWith("/api/map/")) {
       const name = await normalizeMapName(url.pathname.slice("/api/map/".length));
       const response: MapResponse = { map: await loadMap(name) };
@@ -71,7 +90,8 @@ const server = Bun.serve<SocketData>({
       room.addConnection({
         id: ws.data.id,
         transport: "websocket",
-        send: (message) => ws.send(message),
+        sendReliable: (message) => ws.send(message),
+        sendUnreliable: (message) => ws.send(message),
       });
     },
     message(ws: ServerWebSocket<SocketData>, message: string | Buffer) {
@@ -81,12 +101,6 @@ const server = Bun.serve<SocketData>({
       room.removeConnection(ws.data.id);
     },
   },
-});
-
-await maybeStartWebTransport(room, {
-  port: Number(Bun.env.WT_PORT ?? 4433),
-  certFile: Bun.env.WT_CERT_FILE,
-  keyFile: Bun.env.WT_KEY_FILE,
 });
 
 console.info(`Soldat web server listening on http://127.0.0.1:${server.port}`);

@@ -6,8 +6,12 @@ soldat-source/
 web/node_modules/
 web/dist/
 web/coverage/
+web/.certs/
+web/.playwright-cli/
+web/output/
 
 # Local machine/editor noise.
+.codex/
 .DS_Store
 .env
 .env.*

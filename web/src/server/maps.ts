@@ -2,7 +2,9 @@ import { readdir } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import { parsePmsMap, type PmsMap } from "../shared/pms";
 
-export const BASE_ROOT = resolve(import.meta.dir, "../../../soldat-base-master");
+export const BASE_ROOT = resolve(
+  Bun.env.SOLDAT_BASE_ROOT ?? resolve(import.meta.dir, "../../../soldat-base-master"),
+);
 export const MAP_ROOT = resolve(BASE_ROOT, "shared/maps");
 export const DEFAULT_MAP = "ctf_B2b.pms";
 

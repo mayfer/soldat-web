@@ -86,6 +86,13 @@ export type PmsWaypoint = {
   connections: number[];
 };
 
+export type PmsSector = {
+  x: number;
+  y: number;
+  /** One-based polygon indices, matching the PMS file and Pascal runtime. */
+  polygons: number[];
+};
+
 export type PmsMap = {
   version: number;
   name: string;
@@ -99,6 +106,9 @@ export type PmsMap = {
   steps: number;
   randomId: number;
   polygons: PmsPolygon[];
+  sectorsDivision: number;
+  sectorsNum: number;
+  sectors: PmsSector[];
   scenery: PmsScenery[];
   props: PmsProp[];
   colliders: PmsCollider[];
@@ -206,7 +216,7 @@ export function parsePmsMap(buffer: ArrayBuffer): PmsMap {
   const randomId = reader.i32();
 
   const polygons = readPolygons(reader);
-  skipSectors(reader);
+  const { sectorsDivision, sectorsNum, sectors } = readSectors(reader);
   const props = readProps(reader);
   const scenery = readScenery(reader);
   const colliders = readColliders(reader);
@@ -227,6 +237,9 @@ export function parsePmsMap(buffer: ArrayBuffer): PmsMap {
     steps,
     randomId,
     polygons,
+    sectorsDivision,
+    sectorsNum,
+    sectors,
     scenery,
     props,
     colliders,
@@ -275,15 +288,33 @@ function readVec3(reader: BinaryReader): Vec3 {
   return { x: reader.f32(), y: reader.f32(), z: reader.f32() };
 }
 
-function skipSectors(reader: BinaryReader): void {
-  reader.i32();
-  const numSectors = reader.i32();
-  const side = numSectors * 2 + 1;
-  const sectorCount = side * side;
-  for (let i = 0; i < sectorCount; i += 1) {
-    const polygonCount = reader.u16();
-    reader.skip(polygonCount * 2);
+function readSectors(reader: BinaryReader): {
+  sectorsDivision: number;
+  sectorsNum: number;
+  sectors: PmsSector[];
+} {
+  const sectorsDivision = reader.i32();
+  const sectorsNum = reader.i32();
+  if (sectorsNum < 0 || sectorsNum > 25) {
+    throw new Error(`Invalid PMS sector radius: ${sectorsNum}`);
   }
+  const sectors: PmsSector[] = [];
+  for (let x = -sectorsNum; x <= sectorsNum; x += 1) {
+    for (let y = -sectorsNum; y <= sectorsNum; y += 1) {
+      const polygonCount = reader.u16();
+      const polygons = Array.from({ length: polygonCount }, () => reader.u16());
+      sectors.push({ x, y, polygons });
+    }
+  }
+  return { sectorsDivision, sectorsNum, sectors };
+}
+
+export function sectorAt(map: PmsMap, x: number, y: number): PmsSector | undefined {
+  if (x < -map.sectorsNum || x > map.sectorsNum || y < -map.sectorsNum || y > map.sectorsNum) {
+    return undefined;
+  }
+  const side = map.sectorsNum * 2 + 1;
+  return map.sectors[(x + map.sectorsNum) * side + (y + map.sectorsNum)];
 }
 
 function readProps(reader: BinaryReader): PmsProp[] {

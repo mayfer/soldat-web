@@ -1,0 +1,241 @@
+# OpenSoldat parity audit
+
+Audit baseline: OpenSoldat 1.8 source revision
+`967097b7623f6e8b24b3bc7ad10d97a9367a99f0` and base content tag `v0.2`.
+“Exact” below means traceable to that baseline, not merely visually similar.
+
+## Verdict
+
+The previous attempt was a useful browser prototype, but it had re-invented
+movement timing, collision, character posing, particles, terrain shading, HUD,
+camera aim offset, audio, death, and packet delivery. This pass replaced the
+core movement/collision path, core Gostek pose, default HUD/cursor, camera, and
+transport policy with source-traced implementations and tests. Primary weapon
+attachment and the standard Fire-origin path are now source-traced as well.
+
+It is still not the complete Soldat engine. The largest remaining fidelity
+gaps are textured vertex terrain, special/team collision state, the complete
+Gostek/equipment/corpse renderer, TSpark/weather, full weapon/bullet behavior,
+game modes, menus/chat/scoreboard/minimap, and the native audio registry.
+
+The rule for future work is: transliterate source behavior first, preserve its
+fixed-tick ordering and assignment semantics, and require numerical traces or
+golden frames before calling a subsystem exact.
+
+## Physics and animation
+
+### Implemented: fixed tick and force order
+
+Native code runs at 60 Hz. `Parts.pas:106-123` adds gravity and the previous
+tick’s pending force to velocity, moves by the *undamped* velocity, multiplies
+velocity by `0.99`, then clears force. Client/server loops call this before
+`TSprite.Update` (`client/UpdateFrame.pas:54-62`,
+`server/ServerLoop.pas:292-299`). `ControlSprite` then prepares the next tick’s
+force; direction, animation, and collision follow (`Sprites.pas:438-876`).
+
+The old port consumed current input immediately and integrated arbitrary render
+frame `dt`. The shared simulation now uses whole 60 Hz ticks, pending force,
+native Euler order, and source velocity units. Position, velocity, force, and
+collision-vector assignments round at the Pascal `Single`/binary32 boundaries
+instead of remaining JavaScript binary64. Numerical tests include an exact
+120-tick Euler/control trace and identical authoritative results under 60 Hz
+and 144 Hz render cadence.
+
+### Implemented: movement branches, jumps, prone, rolls, and jets
+
+The invented `-135`/`-120` launch impulses, side boost, and normal displacement
+were removed. Vertical jump now queues `forceY=-0.66` only on Jump frames 9–14;
+side jump queues `forceX=±0.30` and `forceY=-0.30/1.2` only on JumpSide frames
+4–10 (`Control.pas:1777-1898`).
+
+Control uses native branch priority: roll/backflip, Down+Right, Down+Left,
+prone, Up+Right, Up+Left, Up, Down, Right, Left, idle
+(`Control.pas:1582-1983`). Tests cover assignment versus addition, roll
+asymmetry, facing update timing, final animation frames, integer jet drain, and
+global-tick alternating air recharge (`Control.pas:313-388`,
+`Sprites.pas:1136-1144`).
+
+Native signed-16-bit mouse aim updates, simultaneous left/right history,
+team-0 spawn selection/fallback, immediate sector-boundary respawn, the
+90-server-tick stale-input cutoff, and normal `STARTHEALTH=150` are now covered
+as source-sized state and regression tests.
+
+### Implemented subset: player/map collision
+
+The old iterative minimum-translation resolver, ground snap, `ny < -0.38`
+walkability rule, and tangent lock were removed. Neutral-player collision now
+ports the native sequence: strict sector candidates; two velocity-offset head
+probes; slope leg adjustment; short-circuited foot probes; stepped radius and
+vertex probes; polygon normals; infinite-edge `ClosestPerpendicular`; mutable
+old position; surface coefficients; ice; and raw-normal bounciness
+(`Sprites.pas:819-870,2462-2906`, `PolyMap.pas:457-534`).
+
+The stationary `Step.Y > SLIDELIMIT` branch now retains the source's second
+binary32 perpendicular normalization and locks an idle player to `OldPos`.
+Between fixed ticks, rendering speculates one isolated collision-resolved tick
+instead of projecting raw Euler motion into a slope; a 600-tick mild-slope lock
+and a real `ctf_B2b` seam are regression fixtures.
+
+Still missing are team/flag-carrier decisions, stateful background transitions,
+deadly/hurt/regen/lava/explosion polygon side effects, realistic fall damage,
+collision sound/particles, and `OnGroundPermanent`/LAW state. Those require
+new simulation state; they must not be guessed from polygon type alone.
+
+## Rendering and presentation
+
+### Implemented: asset overrides and background anchoring
+
+Native checks for a same-stem PNG override before loading a referenced bitmap
+(`GameRendering.pas:284-300`). The static resolver now does so case
+insensitively and has byte-level regression tests; `ctf_B2b` alone contains 28
+affected scenery entries. The map background gradient is now anchored to the
+sector-derived world Y extent (`MapGraphics.pas:647-675`).
+
+### Remaining P0: map triangles
+
+Native submits every terrain vertex’s position, UV, and RGBA directly
+(`MapGraphics.pas:677-714`). Canvas still averages vertex colors and cannot
+reproduce barycentric color/texture interpolation and native blending exactly.
+A WebGL2 terrain path is required; further Canvas color tuning would only create
+another approximation.
+
+### Implemented subset: Gostek and animations
+
+The procedural seven-sprite/sine-wave pose was removed. The client loads all 14
+POAs expressible by the current state enum, composes the native 20-point
+skeleton, applies head/arm aim, and draws the 15 always-visible core definitions
+in native order with source pivots, flex, flips, `y+1`, and
+`[SCALE] DefaultScale=4.5` (`Anims.pas`, `Sprites.pas`,
+`GostekGraphics.inc`).
+
+The full native table has 134 definitions and 44 animations. Remaining work is
+clips and secondary equipment, grenades, complete bow states, jet feet, wounds,
+vest/team variants, hair/headgear/chains/cigar, color channels, 30 currently
+unrepresented body animations, and retained corpse/half-dead constraint
+simulation.
+
+### Implemented subset: held weapons and Fire origin
+
+Primary weapons attach to the native skeleton points and pivots from
+`GostekGraphics.inc` (normally 16→15; the knife uses 16→20). The one-tick fire
+bitmap uses its own per-weapon pivot, point 16 anchor, point 15 rotation,
+left-facing axial mirror, and `DefaultScale=4.5`; the former centered,
+heuristically scaled 80 ms flash was removed.
+
+For standard firearms, `TSprite.Fire` now sees retained point 15/16 from the
+preceding sprite update, aims from point 15, starts at `Pos15 - direction*4`
+with `Y-2`, applies the native inside-polygon `Y+2.5` correction, and inherits
+the post-Euler/pre-Control player velocity (`Sprites.pas:3974-4196,
+4852-4873`). Knife-style weapons use the retained hands direction. Flamer and
+Chainsaw preserve their 3×/2× velocity origin offsets, `CreatePart` starts
+`OldPos` at `Start`, and a local predicted bullet is advanced through its
+native creation tick before first display. Native velocity-led projectile
+styles render at `BulletPos + BulletVel`, with their bitmap anchored at the
+leading tip and the first two tick bitmaps suppressed (`Bullets.pas:743-835`).
+Snapshot codec v5 carries retained anchors plus stable `fireId`/pellet
+identities, so prediction reconciliation never reconstructs weapon phase or
+guesses projectile identity from spatial proximity.
+
+Locally predicted and authoritative projectiles are one visual entity. A
+cumulative fire counter survives superseded WebTransport input datagrams, the
+server consumes skipped counters in order, and spread uses the same per-shot
+seed on prediction and authority. On acknowledgement, the authoritative state
+is placed under the exact last predicted visual and positional/velocity error
+decays with a 60 ms half-life. This is presentation-only; hits and map
+collisions remain server authoritative.
+
+Spread, recoil/bink, special fire restrictions, dual-Eagle placement, exact
+per-style bullet physics/hit logic, and the remaining weapon/body animation
+state are still part of the larger incomplete weapon subsystem.
+
+### Implemented subset: HUD, camera, and death
+
+The permanent glass toolbar and line crosshair were removed. The in-game HUD
+now uses canonical interface images, 640×480 source anchors, widescreen relative
+anchors, native bar cropping, mod.ini scales, cursor alpha, and the original
+respawn text coordinates (`InterfaceGraphics.pas:151-230,409-454,1620-1641`).
+Development controls live behind Escape. The original full Esc/team/weapon
+menus, chat, scoreboard, minimap, and spectator UI are still missing.
+
+Camera follow and aim offset now use `client/UpdateFrame.pas:315-337`. Death is
+durable with the default 360-tick server countdown instead of immediate
+respawn. A live Gostek is no longer drawn while dead; corpse skeleton physics is
+still required for complete presentation.
+
+### Remaining P0/P1: sparks, weather, and audio
+
+Native `TSpark` styles 1–73 define exact sprites, physics, collision, lifetime,
+and sound (`Sparks.pas`). Timer/random recipes for dust, jet, blood, and
+explosions remain placeholders. Weather needs styles 38/39/53 and wind audio
+(`client/WeatherEffects.pas:25-116`).
+
+Only a small sound subset is loaded and the port still has invented random
+pitch/throttling. Native has a full sample registry, spatial variants,
+dedicated channels, loops, and map-step families.
+
+## Multiplayer and WebTransport
+
+### Implemented transport path
+
+The old adapter put every message on lossy datagrams and its optional native
+module had not installed its ARM64 binary. The normal development path now
+uses the native `@fails-components/webtransport` HTTP/3 implementation and
+connects sessions directly to the Bun authoritative room:
+
+- datagrams carry current input and compact snapshots, because newer state
+  supersedes older state;
+- a four-byte big-endian length-framed bidirectional stream carries hello,
+  welcome, maps, notices, events, and protocol-compatible respawn packets;
+- WebSocket remains the fallback with the same validated room protocol.
+
+Snapshots use a versioned binary codec. Velocity is stored at the native
+binary32 tick-unit boundary rather than rounding a pixels/second conversion.
+Snapshots above the negotiated/path-safe datagram size are split into ticked
+fragments; the receiver reassembles only the newest tick, so a 32-player
+snapshot remains supersedable datagram traffic instead of blocking durable
+events on the reliable stream.
+
+The room now requires a valid versioned hello before creating a player,
+validates all input fields, rejects stale sequences, limits packet sizes and
+concurrent WebTransport sessions, restricts map changes to the host, advances
+with an elapsed-time 60 Hz clock, and owns the death countdown. WebTransport
+startup/session waits are bounded, essential-stream failure reconnects through
+WebSocket before retrying QUIC, and oversized reliable client frames are
+rejected before buffering.
+
+The browser restores pending force, direction, animation tick, and collision
+state from each authoritative snapshot, drops acknowledged input, and replays
+newer 60 Hz samples. Reconciliation never blends back into physics: ordinary
+authoritative differences become a render-only offset from the exact last
+displayed fractional-tick position, then decay continuously. This removes the
+recurring player/camera snaps in the old port while respawns and real teleports
+still snap deliberately.
+
+### Remaining multiplayer work
+
+- delta/interest encoding and measured high-player-count bandwidth;
+- redundant edge-input history so a one-tick jump/prone press survives a lost
+  input datagram;
+- explicit shot IDs/seeds and lag-compensation policy;
+- authentication, per-origin/rate policy, and robust host transfer;
+- multi-client automated loss, duplication, reordering, and latency tests;
+- browser compatibility coverage beyond the current Chrome/loopback path;
+- production admission, origin, certificate-rotation, and rate-limit policy.
+
+The Deno 2.9 sidecar experiment was removed from the supported path after a
+real-Chrome test exposed a one-way interoperability failure: Deno reported its
+stream and datagram writes complete, while Chromium received no application
+traffic and closed at its four-second QUIC idle timeout. The native listener
+then passed the same Chrome test, stayed on WebTransport, delivered snapshots,
+and cleaned up to one room player.
+
+## Ordered implementation path
+
+1. ~~Fixed-tick Euler/control trace parity.~~
+2. ~~Neutral-player sector/probe collision core.~~ Extend special/team state.
+3. ~~Compact snapshots and acknowledged-input replay.~~ Add interest/deltas.
+4. WebGL2 PMS triangles with exact per-vertex attributes.
+5. ~~Core POA Gostek.~~ Complete the 134-entry table and corpse constraints.
+6. Port TSpark, bullet, and weather styles with deterministic event inputs.
+7. Complete native menus/chat/scoreboard/minimap and the audio registry.
+8. Add full native-versus-web trace and golden-image harnesses at each stage.

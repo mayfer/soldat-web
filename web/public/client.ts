@@ -8,6 +8,40 @@ import {
   type Rgba,
   type Vec2,
 } from "../src/shared/pms";
+import {
+  SOLDAT_DEFAULT_AIM_DISTANCE,
+  soldatCameraAimOffset,
+  stepSoldatCameraElapsed,
+} from "../src/shared/camera";
+import { soldatBackgroundColorAt } from "../src/shared/mapRendering";
+import {
+  GOSTEK_CORE_SPRITE_FILES,
+  SOLDAT_ANIMATION_POA_FILES,
+  SOLDAT_DEFAULT_TEXTURE_SCALE,
+  composeGostekSkeleton,
+  createGostekCoreDrawRecords,
+  gostekPositionForLegsAnimation,
+  type GostekAnimationLibrary,
+  type GostekCoreDrawRecord,
+  type GostekSkeletonPose,
+} from "../src/shared/gostek";
+import {
+  DEFAULT_INTERFACE_ASSETS,
+  DEFAULT_INTERFACE_ASSET_PATHS,
+  createDefaultInterfaceLayout,
+  defaultInterfaceBarCrop,
+  defaultInterfaceTextureScale,
+  type InterfacePoint,
+} from "../src/shared/interfaceLayout";
+import { parsePoaAnimation } from "../src/shared/po";
+import {
+  decayVisualCorrection,
+  interpolateCollisionResolvedPlayerPosition,
+  preserveReconciledVisualPosition,
+  recordPendingInput,
+  replayUnacknowledgedInputs,
+  type VisualCorrection,
+} from "../src/shared/prediction";
 import type {
   ClientMessage,
   MapListResponse,
@@ -16,11 +50,37 @@ import type {
   ServerMessage,
   SnapshotPlayer,
   SnapshotProjectile,
+  WebTransportConfigResponse,
   WeaponListResponse,
 } from "../src/shared/protocol";
 import { PROTOCOL_VERSION } from "../src/shared/protocol";
 import {
+  decodeSnapshotDatagram,
+  isSnapshotDatagram,
+} from "../src/shared/snapshotCodec";
+import {
+  projectileBitmapVisible,
+  projectileRenderGeometry,
+  projectileVelocityLed,
+} from "../src/shared/projectileRender";
+import {
+  applyProjectileVisualCorrection,
+  decayProjectileVisualCorrection,
+  projectilePredictionKey,
+  projectileVisualCorrection,
+  type ProjectileVisualCorrection,
+} from "../src/shared/projectileReconciliation";
+import {
+  ReliableMessageDecoder,
+  SnapshotFragmentReassembler,
+  deliveryForClientMessage,
+  encodeDatagramMessage,
+  encodeReliableMessage,
+  isSnapshotFragmentDatagram,
+} from "../src/shared/wire";
+import {
   SIM_GRAVITY,
+  SOLDAT_DEFAULT_HEALTH,
   createEmptyInput,
   fireOriginForPlayer,
   jetFuelLimitForMap,
@@ -28,11 +88,16 @@ import {
   spawnProjectile,
   startReload,
   stepPlayer,
+  stepProjectile,
   type InputState,
   type SimPlayer,
   type SimProjectile,
 } from "../src/shared/sim";
-import { HELD_WEAPON_ANCHOR, weaponGeometry } from "../src/shared/weaponGeometry";
+import {
+  heldWeaponDrawRecord,
+  weaponFireDrawRecord,
+  weaponGeometry,
+} from "../src/shared/weaponGeometry";
 import {
   fireIntervalSeconds,
   fireSoundForWeapon,
@@ -44,30 +109,42 @@ import {
 const SOLDAT_GAME_HEIGHT = 480;
 const SOLDAT_MIN_FOV = 1.25;
 const SOLDAT_MAX_FOV = 1.78;
+const SOLDAT_TICK_SECONDS = 1 / 60;
 const SOUND_MAXDIST = 750;
 const BACKGROUND_POLYGON_TYPES = new Set([24, 25]);
 const SOLDAT_PROP_PIVOT_X = 0;
 const SOLDAT_PROP_PIVOT_Y = 1;
-const GOSTEK_RENDER_ORIGIN_Y = -22;
-const GOSTEK_RENDER_SCALE = 0.44;
-const GOSTEK_PART_SCALE = 0.5;
+const GOSTEK_ASSET_ROOT = "/assets/shared/gostek-gfx";
+const GOSTEK_ANIMATION_ROOT = "/assets/shared/anims";
 const GOSTEK_NAME_Y = -32;
-const GOSTEK_AIM_Y = -12;
 const MAX_VISUAL_EFFECTS = 192;
+const MAX_WORLD_PARTICLES = 420;
+const INTERPOLATION_DELAY_MS = 95;
+const GOSTEK_CORE_DRAWABLE_PATHS = GOSTEK_CORE_SPRITE_FILES.map(
+  (file) => `${GOSTEK_ASSET_ROOT}/${file}`,
+);
 const EXPLOSION_FRAME_PATHS = Array.from(
   { length: 16 },
   (_, index) => `/assets/shared/sparks-gfx/explosion/explode${index + 1}.png`,
 );
 const PRELOADED_DRAWABLE_PATHS = [
   ...EXPLOSION_FRAME_PATHS,
+  ...GOSTEK_CORE_DRAWABLE_PATHS,
+  ...DEFAULT_INTERFACE_ASSET_PATHS,
   "/assets/shared/sparks-gfx/explosion/smoke5.png",
   "/assets/shared/sparks-gfx/bigsmoke.png",
+  "/assets/shared/sparks-gfx/smoke.png",
+  "/assets/shared/sparks-gfx/sand.png",
+  "/assets/shared/sparks-gfx/odlamek1.png",
+  "/assets/shared/sparks-gfx/odlamek2.png",
   "/assets/shared/weapons-gfx/m79.png",
   "/assets/shared/weapons-gfx/m79-bullet.png",
   "/assets/shared/weapons-gfx/m79-fire.png",
   "/assets/shared/weapons-gfx/frag-grenade.png",
   "/assets/shared/weapons-gfx/missile.png",
   "/assets/shared/sparks-gfx/blood.png",
+  "/assets/shared/sparks-gfx/lilblood.png",
+  "/assets/shared/sparks-gfx/splat.png",
   "/assets/shared/sparks-gfx/odprysk.png",
   "/assets/shared/sparks-gfx/plomyk.png",
   "/assets/shared/sparks-gfx/spawnspark.png",
@@ -85,28 +162,25 @@ const PRELOADED_SOUND_FILES = [
 ];
 
 const canvasElement = document.querySelector<HTMLCanvasElement>("#game");
+const configPanelElement = document.querySelector<HTMLElement>("#configPanel");
+const configCloseElement = document.querySelector<HTMLButtonElement>("#configClose");
 const mapSelectElement = document.querySelector<HTMLSelectElement>("#mapSelect");
 const weaponSelectElement = document.querySelector<HTMLSelectElement>("#weaponSelect");
 const nameInputElement = document.querySelector<HTMLInputElement>("#nameInput");
-const respawnButtonElement = document.querySelector<HTMLButtonElement>("#respawnButton");
 const transportLabelElement = document.querySelector<HTMLElement>("#transport");
 const playersLabelElement = document.querySelector<HTMLElement>("#players");
-const ammoLabelElement = document.querySelector<HTMLElement>("#ammo");
 const fpsLabelElement = document.querySelector<HTMLElement>("#fps");
 const frameMsLabelElement = document.querySelector<HTMLElement>("#frameMs");
-const healthBar = document.querySelector<HTMLElement>("#healthBar");
-const jetBar = document.querySelector<HTMLElement>("#jetBar");
-const reloadBar = document.querySelector<HTMLElement>("#reloadBar");
 
 if (
   !canvasElement ||
+  !configPanelElement ||
+  !configCloseElement ||
   !mapSelectElement ||
   !weaponSelectElement ||
   !nameInputElement ||
-  !respawnButtonElement ||
   !transportLabelElement ||
   !playersLabelElement ||
-  !ammoLabelElement ||
   !fpsLabelElement ||
   !frameMsLabelElement
 ) {
@@ -114,13 +188,13 @@ if (
 }
 
 const canvas = canvasElement;
+const configPanel = configPanelElement;
+const configClose = configCloseElement;
 const mapSelect = mapSelectElement;
 const weaponSelect = weaponSelectElement;
 const nameInput = nameInputElement;
-const respawnButton = respawnButtonElement;
 const transportLabel = transportLabelElement;
 const playersLabel = playersLabelElement;
-const ammoLabel = ammoLabelElement;
 const fpsLabel = fpsLabelElement;
 const frameMsLabel = frameMsLabelElement;
 
@@ -134,8 +208,10 @@ const keys = new Set<string>();
 const mouse = { x: 0, y: 0, worldX: 0, worldY: 0, down: false, rightDown: false };
 const imageCache = new Map<string, ImageAsset | undefined>();
 const sceneryTintCache = new Map<string, HTMLCanvasElement | undefined>();
+const gostekTintCache = new Map<string, HTMLCanvasElement | undefined>();
+let gostekAnimations: GostekAnimationLibrary = {};
 const input: InputState = createEmptyInput();
-const camera = { x: 0, y: 0, zoom: 1 };
+const camera = { x: 0, y: 0 };
 const projection = {
   gameWidth: 640,
   gameHeight: SOLDAT_GAME_HEIGHT,
@@ -151,6 +227,7 @@ const snapshots = {
 };
 const snapshotHistory: SnapshotFrame[] = [];
 const visualEffects: VisualEffect[] = [];
+const worldParticles: WorldParticle[] = [];
 const shellEffects: ShellEffect[] = [];
 const localProjectileEffects: LocalProjectileEffect[] = [];
 const jetTrailEffects: JetTrailEffect[] = [];
@@ -177,12 +254,23 @@ let fpsAccumulatorMs = 0;
 let fpsFrames = 0;
 let nextLocalProjectileId = -1;
 const lastJetTrailByPlayer = new Map<string, number>();
+const lastFootDustByPlayer = new Map<string, number>();
+let serverClockOffsetMs = 0;
+let latestSnapshotTick = -1;
+let configPanelOpen = false;
+let pendingInputs: InputState[] = [];
+let localVisualCorrection: VisualCorrection = { x: 0, y: 0 };
+let lastLocalPredictionAt = 0;
+let localRenderedPosition: Vec2 | undefined;
 
 nameInput.value = playerName;
 
 async function boot(): Promise<void> {
-  const mapList = await fetchJson<MapListResponse>("/api/maps");
-  const weaponList = await fetchJson<WeaponListResponse>("/api/weapons");
+  const [mapList, weaponList, transportConfig] = await Promise.all([
+    fetchJson<MapListResponse>("/api/maps"),
+    fetchJson<WeaponListResponse>("/api/weapons"),
+    fetchJson<WebTransportConfigResponse>("/api/transport").catch(() => ({ enabled: false })),
+  ]);
   weapons = weaponList.weapons;
   selectedWeaponIndex = weaponList.defaultWeaponIndex;
   input.weaponIndex = selectedWeaponIndex;
@@ -202,27 +290,36 @@ async function boot(): Promise<void> {
   weaponSelect.value = String(selectedWeaponIndex);
   mapSelect.value = selectedMap;
   await loadMap(selectedMap);
-  await preloadRenderAssets();
+  const [, animations] = await Promise.all([
+    preloadRenderAssets(),
+    loadGostekAnimations(),
+  ]);
+  gostekAnimations = animations;
   audio.preload(PRELOADED_SOUND_FILES);
-  connect();
+  connect(transportConfig);
   bindEvents();
   resizeCanvas();
   requestAnimationFrame(draw);
   setInterval(sendInput, 1000 / 60);
 }
 
-function connect(): void {
-  net = new NetClient(handleServerMessage, (status) => {
-    transportLabel.textContent = status;
-  });
-  void net.connect().then(() => {
-    net?.send({
-      type: "hello",
-      protocol: PROTOCOL_VERSION,
-      name: playerName,
-      map: selectedMap,
-    });
-  });
+function connect(transportConfig: WebTransportConfigResponse): void {
+  net = new NetClient(
+    transportConfig,
+    handleServerMessage,
+    (status) => {
+      transportLabel.textContent = status;
+    },
+    () => {
+      net?.send({
+        type: "hello",
+        protocol: PROTOCOL_VERSION,
+        name: playerName,
+        map: selectedMap,
+      });
+    },
+  );
+  void net.connect();
 }
 
 async function loadMap(mapName: string): Promise<void> {
@@ -232,6 +329,9 @@ async function loadMap(mapName: string): Promise<void> {
   mapEdges = computeMapEdges(map);
   invalidateStaticMapLayers();
   selectedMap = mapName;
+  const params = new URLSearchParams(location.search);
+  params.set("map", selectedMap);
+  history.replaceState(null, "", `${location.pathname}?${params.toString()}`);
   camera.x = (map.bounds.minX + map.bounds.maxX) / 2;
   camera.y = (map.bounds.minY + map.bounds.maxY) / 2;
   updateCameraProjection();
@@ -241,6 +341,16 @@ function bindEvents(): void {
   window.addEventListener("resize", resizeCanvas);
   window.addEventListener("keydown", (event) => {
     audio.unlock();
+    if (event.code === "Escape") {
+      if (!event.repeat) {
+        setConfigPanelOpen(!configPanelOpen);
+      }
+      event.preventDefault();
+      return;
+    }
+    if (configPanelOpen || isFormControl(event.target)) {
+      return;
+    }
     keys.add(event.code);
     const numericWeapon = weaponIndexFromKey(event.code);
     if (numericWeapon !== undefined) {
@@ -253,6 +363,7 @@ function bindEvents(): void {
   });
   window.addEventListener("keyup", (event) => keys.delete(event.code));
   window.addEventListener("pointerdown", () => audio.unlock());
+  configClose.addEventListener("click", () => setConfigPanelOpen(false));
   canvas.addEventListener("mousemove", (event) => {
     const rect = canvas.getBoundingClientRect();
     mouse.x = event.clientX - rect.left;
@@ -285,12 +396,13 @@ function bindEvents(): void {
     event.preventDefault();
   });
   mapSelect.addEventListener("change", () => {
-    selectedMap = mapSelect.value;
-    const params = new URLSearchParams(location.search);
-    params.set("map", selectedMap);
-    history.replaceState(null, "", `${location.pathname}?${params.toString()}`);
-    void loadMap(selectedMap);
-    net?.send({ type: "hello", protocol: PROTOCOL_VERSION, name: playerName, map: selectedMap });
+    const requestedMap = mapSelect.value;
+    net?.send({
+      type: "hello",
+      protocol: PROTOCOL_VERSION,
+      name: playerName,
+      map: requestedMap,
+    });
   });
   nameInput.addEventListener("change", () => {
     playerName = nameInput.value.trim() || playerName;
@@ -301,7 +413,25 @@ function bindEvents(): void {
   weaponSelect.addEventListener("change", () => {
     selectWeapon(Number(weaponSelect.value));
   });
-  respawnButton.addEventListener("click", () => net?.send({ type: "respawn" }));
+}
+
+function setConfigPanelOpen(open: boolean): void {
+  configPanelOpen = open;
+  configPanel.hidden = !open;
+  if (open) {
+    keys.clear();
+    mouse.down = false;
+    mouse.rightDown = false;
+    nameInput.focus();
+  } else {
+    canvas.focus();
+  }
+}
+
+function isFormControl(target: EventTarget | null): boolean {
+  return target instanceof HTMLInputElement ||
+    target instanceof HTMLSelectElement ||
+    target instanceof HTMLButtonElement;
 }
 
 function resizeCanvas(): void {
@@ -331,7 +461,6 @@ function updateCameraProjection(): void {
   projection.viewportHeight = projection.gameHeight * projection.scale;
   projection.offsetX = (canvasWidth - projection.viewportWidth) / 2;
   projection.offsetY = (canvasHeight - projection.viewportHeight) / 2;
-  camera.zoom = projection.scale;
   updateMouseWorld();
 }
 
@@ -342,7 +471,20 @@ function sendInput(): void {
   updateMouseWorld();
   input.seq += 1;
   updateInputFromControls();
-  net.send({ type: "input", input });
+  const sample = { ...input };
+  predictLocalPlayer(sample);
+  predictLocalFire();
+  // fireId is cumulative, so a newer datagram superseding the firing packet
+  // still tells the server which predicted shot it must acknowledge.
+  sample.fireId = input.fireId;
+  if (localPredicted) {
+    localPredicted.input.fireId = input.fireId;
+  }
+  pendingInputs = recordPendingInput(pendingInputs, sample);
+  net.send({ type: "input", input: sample });
+  if (localPredicted) {
+    localPredicted.wasFiring = sample.fire;
+  }
 }
 
 function updateInputFromControls(): void {
@@ -351,6 +493,7 @@ function updateInputFromControls(): void {
   input.up = keys.has("KeyW") || keys.has("ArrowUp");
   input.down = keys.has("KeyS") || keys.has("ArrowDown");
   input.jump = keys.has("Space") || input.up;
+  input.prone = keys.has("KeyX");
   input.jet = keys.has("ShiftLeft") || keys.has("ShiftRight") || mouse.rightDown;
   input.fire = mouse.down;
   input.weaponIndex = selectedWeaponIndex;
@@ -362,6 +505,13 @@ function handleServerMessage(message: ServerMessage): void {
   switch (message.type) {
     case "welcome":
       localId = message.id;
+      input.fireId = 0;
+      localProjectileEffects.length = 0;
+      localPredicted = undefined;
+      pendingInputs = [];
+      resetLocalPredictionRendering();
+      latestSnapshotTick = message.tick - 1;
+      snapshotHistory.length = 0;
       transportLabel.textContent = message.transport;
       if (message.map !== selectedMap) {
         selectedMap = message.map;
@@ -371,16 +521,25 @@ function handleServerMessage(message: ServerMessage): void {
       break;
     case "mapChanged":
       if (message.map !== selectedMap) {
+        localPredicted = undefined;
+        pendingInputs = [];
+        resetLocalPredictionRendering();
         selectedMap = message.map;
         mapSelect.value = selectedMap;
         void loadMap(selectedMap);
       }
       break;
     case "snapshot":
+      if (message.tick <= latestSnapshotTick) {
+        return;
+      }
+      latestSnapshotTick = message.tick;
       snapshots.players = message.players;
       snapshots.projectiles = message.projectiles;
+      serverClockOffsetMs += (message.serverTime - Date.now() - serverClockOffsetMs) * 0.08;
       snapshotHistory.push({
         receivedAt: Date.now(),
+        serverTime: message.serverTime,
         players: message.players,
         projectiles: message.projectiles,
       });
@@ -389,12 +548,12 @@ function handleServerMessage(message: ServerMessage): void {
       }
       reconcileLocalPlayer(message.players.find((player) => player.id === localId));
       playersLabel.textContent = String(message.players.length);
-      updateMeters();
       break;
     case "event":
       handleGameEvent(message.event);
       break;
     case "notice":
+      mapSelect.value = selectedMap;
       console.info(message.message);
       break;
   }
@@ -413,6 +572,7 @@ function handleGameEvent(event: ServerGameEvent): void {
       }
       break;
     case "hit":
+      emitBloodSplatters(event.x, event.y, event.impactVX, event.impactVY, 14);
       addVisualEffect({
         kind: "blood",
         x: event.x,
@@ -422,6 +582,7 @@ function handleGameEvent(event: ServerGameEvent): void {
       });
       break;
     case "death":
+      emitBloodSplatters(event.x, event.y, event.impactVX, event.impactVY, 28);
       addVisualEffect({
         kind: "blood",
         x: event.x,
@@ -431,6 +592,7 @@ function handleGameEvent(event: ServerGameEvent): void {
       });
       break;
     case "explosion":
+      emitExplosionDebris(event.x, event.y);
       addVisualEffect({
         kind: "explosion",
         x: event.x,
@@ -458,16 +620,103 @@ function addVisualEffect(effect: VisualEffect): void {
   }
 }
 
-function updateMeters(): void {
-  const snapshot = snapshots.players.find((player) => player.id === localId);
-  const local = localPredicted ? snapshotFromLocalPlayer(localPredicted, snapshot) : snapshot;
-  if (!local || !healthBar || !jetBar || !reloadBar || !map || !ammoLabel) {
+function addWorldParticle(particle: WorldParticle): void {
+  worldParticles.push(particle);
+  if (worldParticles.length > MAX_WORLD_PARTICLES) {
+    worldParticles.splice(0, worldParticles.length - MAX_WORLD_PARTICLES);
+  }
+}
+
+function emitBloodSplatters(
+  x: number,
+  y: number,
+  impactVX: number | undefined,
+  impactVY: number | undefined,
+  count: number,
+): void {
+  const direction = normalize({
+    x: impactVX ?? (Math.random() - 0.5),
+    y: impactVY ?? -0.35,
+  });
+  for (let i = 0; i < count; i += 1) {
+    const spread = (Math.random() - 0.5) * 1.45;
+    const speed = 45 + Math.random() * 155;
+    const angle = Math.atan2(direction.y, direction.x) + spread;
+    addWorldParticle({
+      kind: "blood",
+      x: x + (Math.random() - 0.5) * 7,
+      y: y + (Math.random() - 0.5) * 9,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 25 - Math.random() * 50,
+      bornAt: Date.now(),
+      duration: 520 + Math.random() * 430,
+      gravity: 420,
+      drag: 0.16,
+      scale: 0.18 + Math.random() * 0.28,
+      spin: (Math.random() - 0.5) * 8,
+      spritePath:
+        Math.random() < 0.45
+          ? "/assets/shared/sparks-gfx/lilblood.png"
+          : "/assets/shared/sparks-gfx/blood.png",
+    });
+  }
+}
+
+function emitExplosionDebris(x: number, y: number): void {
+  for (let i = 0; i < 34; i += 1) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 55 + Math.random() * 255;
+    const smoke = i < 16;
+    addWorldParticle({
+      kind: smoke ? "smoke" : "dirt",
+      x: x + (Math.random() - 0.5) * 18,
+      y: y + (Math.random() - 0.5) * 18,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - Math.random() * 75,
+      bornAt: Date.now(),
+      duration: smoke ? 820 + Math.random() * 620 : 500 + Math.random() * 420,
+      gravity: smoke ? -42 : 620,
+      drag: smoke ? 0.55 : 0.22,
+      scale: smoke ? 0.22 + Math.random() * 0.34 : 0.12 + Math.random() * 0.16,
+      spin: (Math.random() - 0.5) * 6,
+      spritePath: smoke
+        ? Math.random() < 0.5
+          ? "/assets/shared/sparks-gfx/smoke.png"
+          : "/assets/shared/sparks-gfx/bigsmoke.png"
+        : Math.random() < 0.5
+          ? "/assets/shared/sparks-gfx/sand.png"
+          : "/assets/shared/sparks-gfx/odlamek1.png",
+    });
+  }
+}
+
+function emitFootDust(player: SnapshotPlayer, facing: number): void {
+  const now = Date.now();
+  const previous = lastFootDustByPlayer.get(player.id) ?? 0;
+  if (now - previous < 95 || Math.abs(player.vx) < 95 || !player.onGround) {
     return;
   }
-  healthBar.style.width = `${clamp(local.health, 0, 100)}%`;
-  jetBar.style.width = `${clamp((local.jetFuel / Math.max(1, jetFuelLimitForMap(map))) * 100, 0, 100)}%`;
-  reloadBar.style.width = `${clamp(local.reloadProgress * 100, 0, 100)}%`;
-  ammoLabel.textContent = `${local.weaponName}: ${local.reloading ? "reloading" : local.ammoInClip}`;
+  lastFootDustByPlayer.set(player.id, now);
+  const speed = clamp(Math.abs(player.vx) / 430, 0.35, 1.25);
+  for (let i = 0; i < 3; i += 1) {
+    addWorldParticle({
+      kind: "dust",
+      x: player.x - facing * (2 + Math.random() * 8),
+      y: player.y + 4 + Math.random() * 3,
+      vx: -Math.sign(player.vx || facing) * (18 + Math.random() * 40) * speed,
+      vy: -18 - Math.random() * 42,
+      bornAt: now,
+      duration: 360 + Math.random() * 220,
+      gravity: 160,
+      drag: 0.45,
+      scale: 0.1 + Math.random() * 0.12,
+      spin: (Math.random() - 0.5) * 5,
+      spritePath:
+        Math.random() < 0.6
+          ? "/assets/shared/sparks-gfx/sand.png"
+          : "/assets/shared/sparks-gfx/puff.png",
+    });
+  }
 }
 
 function draw(now = 0): void {
@@ -481,19 +730,16 @@ function draw(now = 0): void {
   updateMouseWorld();
   updateInputFromControls();
   const simulationDt = simulationFrameSeconds(now);
-  predictLocalPlayer(simulationDt);
-  predictLocalFire();
-  if (localPredicted) {
-    localPredicted.wasFiring = input.fire;
-  }
-  updateMeters();
 
-  const players = renderPlayers();
-  const projectiles = [...renderProjectiles(), ...renderLocalProjectileEffects()];
+  const players = renderPlayers(now, simulationDt);
+  // Authoritative matching claims predicted effects before the latter are
+  // collected, guaranteeing one rendered object even on the first snapshot.
+  const authoritativeProjectiles = renderProjectiles();
+  const localProjectiles = renderLocalProjectileEffects();
+  const projectiles = [...authoritativeProjectiles, ...localProjectiles];
   const local = players.find((player) => player.id === localId);
   if (local) {
-    camera.x += (local.x - camera.x) * 0.14;
-    camera.y += (local.y - camera.y) * 0.14;
+    updateCamera(local, simulationDt);
   }
   updateMouseWorld();
   updateInputFromControls();
@@ -507,10 +753,194 @@ function draw(now = 0): void {
   drawProjectiles(projectiles, viewBounds);
   drawJetTrails(viewBounds);
   drawPlayers(players, viewBounds);
+  drawWorldParticles(viewBounds);
   drawVisualEffects(viewBounds);
   drawStaticMapLayer(map, 1, viewBounds);
   context.restore();
-  drawCrosshair();
+  drawDefaultInterface(local);
+}
+
+function drawDefaultInterface(player: SnapshotPlayer | undefined): void {
+  if (!player || !map) {
+    return;
+  }
+
+  const layout = createDefaultInterfaceLayout(projection.gameWidth);
+  const weapon = weapons[player.weaponIndex];
+  const ammoCapacity = Math.max(1, weapon?.ammo ?? player.ammoInClip);
+  const ammoProgress = player.reloading
+    ? player.reloadProgress
+    : player.ammoInClip / ammoCapacity;
+  const fireProgress = weapon
+    ? (localPredicted?.fireCooldown ?? 0) / Math.max(0.001, fireIntervalSeconds(weapon))
+    : 0;
+
+  context.save();
+  context.translate(projection.offsetX, projection.offsetY);
+  context.scale(projection.scale, projection.scale);
+  context.imageSmoothingEnabled = false;
+
+  drawDefaultInterfaceSprite(DEFAULT_INTERFACE_ASSETS.health, layout.healthIcon);
+  drawDefaultInterfaceBar(
+    DEFAULT_INTERFACE_ASSETS.healthBar,
+    layout.healthBar,
+    player.health / SOLDAT_DEFAULT_HEALTH,
+  );
+  drawDefaultInterfaceSprite(DEFAULT_INTERFACE_ASSETS.ammo, layout.ammoIcon);
+  drawDefaultInterfaceBar(
+    DEFAULT_INTERFACE_ASSETS.reloadBar,
+    layout.ammoBar,
+    ammoProgress,
+  );
+  drawDefaultInterfaceSprite(
+    DEFAULT_INTERFACE_ASSETS.fireBarBackground,
+    layout.fireBarBackground,
+  );
+  drawDefaultInterfaceBar(
+    DEFAULT_INTERFACE_ASSETS.fireBar,
+    layout.fireBar,
+    fireProgress,
+    false,
+  );
+  drawDefaultInterfaceSprite(DEFAULT_INTERFACE_ASSETS.jet, layout.jetIcon);
+  drawDefaultInterfaceBar(
+    DEFAULT_INTERFACE_ASSETS.jetBar,
+    layout.jetBar,
+    player.jetFuel / Math.max(1, jetFuelLimitForMap(map)),
+  );
+
+  if (player.health > 0) {
+    drawDefaultInterfaceText(
+      String(player.ammoInClip),
+      layout.bulletsText,
+      "#f2f428",
+      "right",
+    );
+    drawDefaultInterfaceText(
+      player.weaponName,
+      layout.weaponText,
+      "#fff5b1",
+      "right",
+    );
+  }
+
+  if (player.health <= 0) {
+    drawRespawnStatus(player, layout);
+  }
+  if (player.health > 0 && !configPanelOpen) {
+    drawDefaultInterfaceCursor();
+  }
+  context.restore();
+}
+
+function drawDefaultInterfaceSprite(
+  path: string,
+  point: InterfacePoint,
+  alpha = 1,
+): void {
+  const sprite = drawableFor(path);
+  if (!sprite) {
+    return;
+  }
+  const scale = defaultInterfaceTextureScale(path);
+  context.save();
+  context.globalAlpha = alpha;
+  context.drawImage(
+    sprite,
+    point.x,
+    point.y,
+    drawableWidth(sprite) * scale,
+    drawableHeight(sprite) * scale,
+  );
+  context.restore();
+}
+
+function drawDefaultInterfaceBar(
+  path: string,
+  point: InterfacePoint,
+  progress: number,
+  leftAligned = true,
+): void {
+  const sprite = drawableFor(path);
+  if (!sprite) {
+    return;
+  }
+  const width = drawableWidth(sprite);
+  const height = drawableHeight(sprite);
+  const crop = defaultInterfaceBarCrop(width, height, progress, leftAligned);
+  if (crop.sourceWidth <= 0) {
+    return;
+  }
+  const scale = defaultInterfaceTextureScale(path);
+  context.drawImage(
+    sprite,
+    crop.sourceX,
+    crop.sourceY,
+    crop.sourceWidth,
+    crop.sourceHeight,
+    point.x,
+    point.y,
+    crop.sourceWidth * scale,
+    crop.sourceHeight * scale,
+  );
+}
+
+function drawDefaultInterfaceText(
+  text: string,
+  point: InterfacePoint,
+  color: string,
+  align: CanvasTextAlign,
+): void {
+  context.save();
+  context.font = '12px "Soldat Interface", sans-serif';
+  context.textAlign = align;
+  context.textBaseline = "top";
+  context.fillStyle = color;
+  context.fillText(text, point.x, point.y);
+  context.restore();
+}
+
+function drawRespawnStatus(
+  player: SnapshotPlayer,
+  layout: ReturnType<typeof createDefaultInterfaceLayout>,
+): void {
+  const background = drawableFor(DEFAULT_INTERFACE_ASSETS.back);
+  if (background) {
+    context.save();
+    context.globalAlpha = (200 * 0.56) / 255;
+    context.drawImage(
+      background,
+      layout.respawnBack.x,
+      layout.respawnBack.y,
+      layout.respawnBack.width,
+      layout.respawnBack.height,
+    );
+    context.restore();
+  }
+  if (player.respawnCounter > 0) {
+    drawDefaultInterfaceText(
+      `Respawn in... ${(player.respawnCounter / 60).toFixed(1)}`,
+      layout.respawnText,
+      "rgb(255, 65, 55)",
+      "left",
+    );
+  }
+}
+
+function drawDefaultInterfaceCursor(): void {
+  const cursor = drawableFor(DEFAULT_INTERFACE_ASSETS.cursor);
+  if (!cursor) {
+    return;
+  }
+  const scale = defaultInterfaceTextureScale(DEFAULT_INTERFACE_ASSETS.cursor);
+  const width = drawableWidth(cursor) * scale;
+  const height = drawableHeight(cursor) * scale;
+  const x = (mouse.x - projection.offsetX) / projection.scale - width / 2;
+  const y = (mouse.y - projection.offsetY) / projection.scale - height / 2;
+  context.save();
+  context.globalAlpha = 200 / 255;
+  context.drawImage(cursor, x, y, width, height);
+  context.restore();
 }
 
 function simulationFrameSeconds(now: number): number {
@@ -524,6 +954,31 @@ function simulationFrameSeconds(now: number): number {
   const dt = (now - lastSimulationFrameAt) / 1000;
   lastSimulationFrameAt = now;
   return clamp(dt, 0, 1 / 30);
+}
+
+function updateCamera(player: SnapshotPlayer, dt: number): void {
+  const gameMouseX = clamp(
+    (mouse.x - projection.offsetX) / projection.scale,
+    0,
+    projection.gameWidth,
+  );
+  const gameMouseY = clamp(
+    (mouse.y - projection.offsetY) / projection.scale,
+    0,
+    projection.gameHeight,
+  );
+  // OpenSoldat UpdateFrame.pas:315-337. r_zoom is zero here and the current
+  // reduced simulation has not yet implemented the sniper AimDistCoef state.
+  const aimOffset = soldatCameraAimOffset(
+    { x: gameMouseX, y: gameMouseY },
+    projection.gameWidth,
+    projection.gameHeight,
+    SOLDAT_DEFAULT_AIM_DISTANCE,
+  );
+
+  const next = stepSoldatCameraElapsed(camera, player, aimOffset, dt);
+  camera.x = next.x;
+  camera.y = next.y;
 }
 
 function updateFps(now: number): void {
@@ -545,9 +1000,16 @@ function updateFps(now: number): void {
 }
 
 function drawBackground(activeMap: PmsMap): void {
+  const halfHeight = projection.gameHeight / 2;
+  const top = soldatBackgroundColorAt(activeMap, camera.y - halfHeight, projection.gameHeight);
+  const bottom = soldatBackgroundColorAt(
+    activeMap,
+    camera.y + halfHeight,
+    projection.gameHeight,
+  );
   const gradient = context.createLinearGradient(0, 0, 0, canvasHeight);
-  gradient.addColorStop(0, rgba(activeMap.backgroundTop));
-  gradient.addColorStop(1, rgba(activeMap.backgroundBottom));
+  gradient.addColorStop(0, rgba(top));
+  gradient.addColorStop(1, rgba(bottom));
   context.fillStyle = gradient;
   context.fillRect(0, 0, canvasWidth, canvasHeight);
 }
@@ -557,7 +1019,7 @@ function applyWorldTransform(): void {
     projection.offsetX + projection.viewportWidth / 2,
     projection.offsetY + projection.viewportHeight / 2,
   );
-  context.scale(camera.zoom, camera.zoom);
+  context.scale(projection.scale, projection.scale);
   context.translate(-camera.x, -camera.y);
 }
 
@@ -663,7 +1125,7 @@ function drawPolygons(activeMap: PmsMap, level: 0 | 1, viewBounds: Bounds): void
   const texturePattern =
     textureDrawable === undefined ? undefined : patternFor(textureDrawable);
 
-  context.lineWidth = 1 / camera.zoom;
+  context.lineWidth = 1 / projection.scale;
   for (const polygon of mapPolygonsByLevel[level]) {
     if (!boundsIntersect(polygon.bounds, viewBounds)) {
       continue;
@@ -921,35 +1383,51 @@ function sceneryTintFor(
   return tinted;
 }
 
-function drawProjectiles(projectiles: SnapshotProjectile[], viewBounds: Bounds): void {
+function drawProjectiles(projectiles: RenderProjectile[], viewBounds: Bounds): void {
   context.save();
   context.lineCap = "round";
   for (const projectile of projectiles) {
-    if (!pointInBounds(projectile.x, projectile.y, viewBounds, 96)) {
+    if (
+      projectile.ageTicks !== undefined &&
+      !projectileBitmapVisible(projectile.bulletStyle, projectile.ageTicks)
+    ) {
+      continue;
+    }
+    const geometry = projectileRenderGeometry(projectile);
+    if (!pointInBounds(geometry.headX, geometry.headY, viewBounds, 96)) {
       continue;
     }
     const sprite = projectileSprite(projectile);
-    const angle = Math.atan2(
-      projectile.y - projectile.previousY,
-      projectile.x - projectile.previousX,
+    const speedLine = Math.max(5, geometry.speedPerTick);
+    drawProjectileTrail(
+      projectile,
+      geometry.angle,
+      speedLine,
+      geometry.headX,
+      geometry.headY,
     );
-    const speedLine = Math.max(5, Math.hypot(projectile.x - projectile.previousX, projectile.y - projectile.previousY));
-    drawProjectileTrail(projectile, angle, speedLine);
     if (sprite) {
       context.save();
-      context.translate(projectile.x, projectile.y);
-      context.rotate(angle);
+      context.translate(geometry.headX, geometry.headY);
+      context.rotate(geometry.angle);
       const scale = projectile.bulletStyle === 4 || projectile.bulletStyle === 12 ? 0.34 : 0.22;
       const width = drawableWidth(sprite) * scale;
       const height = drawableHeight(sprite) * scale;
-      context.drawImage(sprite, -width / 2, -height / 2, width, height);
+      // Native velocity-led sprites are anchored at the leading tip. Their
+      // bitmap body extends backward along the shot instead of straddling the
+      // physics position.
+      const anchorX = projectileVelocityLed(projectile.bulletStyle) ? -width : -width / 2;
+      context.drawImage(sprite, anchorX, -height / 2, width, height);
       context.restore();
     } else {
-      context.lineWidth = Math.max(2, projectile.radius * 1.4) / camera.zoom;
+      context.lineWidth = Math.max(2, projectile.radius * 1.4) / projection.scale;
       context.strokeStyle = projectile.color;
       context.beginPath();
-      context.moveTo(projectile.x - Math.cos(angle) * speedLine, projectile.y - Math.sin(angle) * speedLine);
-      context.lineTo(projectile.x, projectile.y);
+      context.moveTo(
+        geometry.headX - Math.cos(geometry.angle) * speedLine,
+        geometry.headY - Math.sin(geometry.angle) * speedLine,
+      );
+      context.lineTo(geometry.headX, geometry.headY);
       context.stroke();
     }
   }
@@ -957,17 +1435,17 @@ function drawProjectiles(projectiles: SnapshotProjectile[], viewBounds: Bounds):
 }
 
 function drawProjectileTrail(
-  projectile: SnapshotProjectile,
+  projectile: RenderProjectile,
   angle: number,
   speedLine: number,
+  headX: number,
+  headY: number,
 ): void {
   const color = projectileTrailColor(projectile);
   const length = projectileTrailLength(projectile, speedLine);
   if (length <= 0) {
     return;
   }
-  const headX = projectile.x;
-  const headY = projectile.y;
   const tailX = headX - Math.cos(angle) * length;
   const tailY = headY - Math.sin(angle) * length;
   const gradient = context.createLinearGradient(tailX, tailY, headX, headY);
@@ -978,7 +1456,7 @@ function drawProjectileTrail(
   context.save();
   context.globalCompositeOperation = "lighter";
   context.lineCap = "round";
-  context.lineWidth = projectileTrailWidth(projectile) / camera.zoom;
+  context.lineWidth = projectileTrailWidth(projectile) / projection.scale;
   context.strokeStyle = gradient;
   context.beginPath();
   context.moveTo(tailX, tailY);
@@ -1046,32 +1524,32 @@ function drawPlayers(players: SnapshotPlayer[], viewBounds: Bounds): void {
     if (!pointInBounds(player.x, player.y, viewBounds, 96)) {
       continue;
     }
-    const aim = normalize({
-      x: player.aimX - player.x,
-      y: player.aimY - (player.y + GOSTEK_AIM_Y),
-    });
-    const facing = aim.x < 0 ? -1 : 1;
-    const aimAngle = Math.atan2(aim.y, Math.abs(aim.x));
+    if (player.health <= 0) {
+      continue;
+    }
+    const facing = player.direction;
     if (player.jetting) {
       emitJetTrail(player, facing);
     }
+    if (
+      player.onGround &&
+      (player.legsAnimation === "run" ||
+        player.legsAnimation === "runBack" ||
+        player.legsAnimation === "crouchRun" ||
+        player.legsAnimation === "crouchRunBack")
+    ) {
+      emitFootDust(player, facing);
+    }
     context.save();
     context.translate(player.x, player.y);
-    context.scale(facing, 1);
 
     if (player.jetting) {
+      context.save();
+      context.scale(facing, 1);
       drawJetFlames(player);
+      context.restore();
     }
-    drawGostek(player, aimAngle, facing);
-    drawHeldWeapon(player, aimAngle);
-
-    if (player.id === localId) {
-      context.strokeStyle = "rgba(255,255,255,0.72)";
-      context.lineWidth = 2 / camera.zoom;
-      context.beginPath();
-      context.arc(0, GOSTEK_AIM_Y, 15, 0, Math.PI * 2);
-      context.stroke();
-    }
+    drawGostek(player, facing);
 
     context.restore();
 
@@ -1081,30 +1559,17 @@ function drawPlayers(players: SnapshotPlayer[], viewBounds: Bounds): void {
 
 function drawNameplate(player: SnapshotPlayer): void {
   context.save();
-  context.font = `${12 / camera.zoom}px system-ui, sans-serif`;
+  context.font = `${12 / projection.scale}px system-ui, sans-serif`;
   context.textAlign = "center";
   context.textBaseline = "bottom";
   context.fillStyle = "rgba(0, 0, 0, 0.6)";
   context.fillText(
     player.name,
-    player.x + 1 / camera.zoom,
-    player.y + GOSTEK_NAME_Y + 1 / camera.zoom,
+    player.x + 1 / projection.scale,
+    player.y + GOSTEK_NAME_Y + 1 / projection.scale,
   );
   context.fillStyle = "#fffaf0";
   context.fillText(player.name, player.x, player.y + GOSTEK_NAME_Y);
-  context.restore();
-}
-
-function drawCrosshair(): void {
-  context.save();
-  context.strokeStyle = "rgba(255, 255, 255, 0.8)";
-  context.lineWidth = 1;
-  context.beginPath();
-  context.moveTo(mouse.x - 7, mouse.y);
-  context.lineTo(mouse.x + 7, mouse.y);
-  context.moveTo(mouse.x, mouse.y - 7);
-  context.lineTo(mouse.x, mouse.y + 7);
-  context.stroke();
   context.restore();
 }
 
@@ -1115,31 +1580,56 @@ function trianglePath(polygon: PmsPolygon): void {
   context.closePath();
 }
 
-function renderPlayers(): SnapshotPlayer[] {
+function renderPlayers(now: number, dt: number): SnapshotPlayer[] {
   const interpolated = interpolatePlayers();
-  if (!localId || !localPredicted) {
+  if (!localId || !localPredicted || !map) {
+    localRenderedPosition = undefined;
     return interpolated;
   }
   const localSnapshot = snapshots.players.find((player) => player.id === localId);
   const predicted = snapshotFromLocalPlayer(localPredicted, localSnapshot);
+  localVisualCorrection = decayVisualCorrection(localVisualCorrection, dt);
+  const betweenTicks = interpolateCollisionResolvedPlayerPosition(
+    localPredicted,
+    map,
+    localPredictionTickFraction(now),
+  );
+  const visualDeltaX = betweenTicks.x + localVisualCorrection.x - predicted.x;
+  const visualDeltaY = betweenTicks.y + localVisualCorrection.y - predicted.y;
+  predicted.x = betweenTicks.x + localVisualCorrection.x;
+  predicted.y = betweenTicks.y + localVisualCorrection.y;
+  predicted.retainedPoint15X += visualDeltaX;
+  predicted.retainedPoint15Y += visualDeltaY;
+  predicted.retainedPoint16X += visualDeltaX;
+  predicted.retainedPoint16Y += visualDeltaY;
+  localRenderedPosition = { x: predicted.x, y: predicted.y };
   const withoutLocal = interpolated.filter((player) => player.id !== localId);
   return [...withoutLocal, predicted];
 }
 
-function renderProjectiles(): SnapshotProjectile[] {
+function renderProjectiles(): RenderProjectile[] {
+  const remote = interpolateRemoteProjectiles();
+  const latestFrame = snapshotHistory.at(-1);
+  const localAuthoritative = snapshots.projectiles
+    .filter((projectile) => projectile.ownerId === localId)
+    .map((projectile) => extrapolateLatestProjectile(projectile, latestFrame?.serverTime));
+  return reconcileAuthoritativeProjectiles([...remote, ...localAuthoritative]);
+}
+
+function interpolateRemoteProjectiles(): SnapshotProjectile[] {
   if (snapshotHistory.length < 2) {
-    return snapshots.projectiles.filter((projectile) => !isSuppressedAuthoritativeProjectile(projectile));
+    return snapshots.projectiles.filter((projectile) => projectile.ownerId !== localId);
   }
-  const targetTime = Date.now() - 95;
-  const afterIndex = snapshotHistory.findIndex((frame) => frame.receivedAt >= targetTime);
+  const targetTime = Date.now() + serverClockOffsetMs - INTERPOLATION_DELAY_MS;
+  const afterIndex = snapshotHistory.findIndex((frame) => frame.serverTime >= targetTime);
   if (afterIndex <= 0) {
-    return snapshots.projectiles.filter((projectile) => !isSuppressedAuthoritativeProjectile(projectile));
+    return snapshots.projectiles.filter((projectile) => projectile.ownerId !== localId);
   }
   const before = snapshotHistory[afterIndex - 1];
   const after = snapshotHistory[afterIndex];
-  const t = interpolationAmount(before.receivedAt, after.receivedAt, targetTime);
+  const t = interpolationAmount(before.serverTime, after.serverTime, targetTime);
   return after.projectiles
-    .filter((projectile) => !isSuppressedAuthoritativeProjectile(projectile))
+    .filter((projectile) => projectile.ownerId !== localId)
     .map((next) => {
       const previous = before.projectiles.find((projectile) => projectile.id === next.id);
       if (!previous) {
@@ -1155,62 +1645,133 @@ function renderProjectiles(): SnapshotProjectile[] {
     });
 }
 
-function isSuppressedAuthoritativeProjectile(projectile: SnapshotProjectile): boolean {
-  if (projectile.ownerId !== localId) {
-    return false;
+function extrapolateLatestProjectile(
+  projectile: SnapshotProjectile,
+  serverTime: number | undefined,
+): SnapshotProjectile {
+  if (serverTime === undefined) {
+    return projectile;
   }
-  const now = performance.now();
-  return localProjectileEffects.some(
-    (effect) =>
-      effect.ownerId === projectile.ownerId &&
-      effect.weaponIndex === projectile.weaponIndex &&
-      now - effect.bornAt < Math.min(420, effect.visualTtl * 1000 + 120),
+  const elapsedTicks = clamp(
+    ((Date.now() + serverClockOffsetMs - serverTime) / 1000) / SOLDAT_TICK_SECONDS,
+    0,
+    6,
   );
+  const tickX = projectile.x - projectile.previousX;
+  const tickY = projectile.y - projectile.previousY;
+  const x = projectile.x + tickX * elapsedTicks;
+  const y = projectile.y + tickY * elapsedTicks;
+  return {
+    ...projectile,
+    x,
+    y,
+    previousX: x - tickX,
+    previousY: y - tickY,
+  };
 }
 
-function renderLocalProjectileEffects(): SnapshotProjectile[] {
+function reconcileAuthoritativeProjectiles(
+  projectiles: SnapshotProjectile[],
+): RenderProjectile[] {
+  const now = performance.now();
+  const authoritativeIds = new Set<number>();
+  const rendered = projectiles.map((projectile) => {
+    if (projectile.ownerId !== localId || projectile.fireId <= 0) {
+      return projectile;
+    }
+    authoritativeIds.add(projectile.id);
+    const key = projectilePredictionKey(projectile);
+    const effect = localProjectileEffects.find(
+      (candidate) => projectilePredictionKey(candidate) === key,
+    );
+    if (!effect) {
+      return projectile;
+    }
+    if (effect.authoritativeId === undefined) {
+      effect.authoritativeId = projectile.id;
+      effect.correction = projectileVisualCorrection(
+        localProjectileSnapshot(effect, now),
+        projectile,
+      );
+      effect.correctionAt = now;
+    } else {
+      const elapsedSeconds = Math.max(0, now - effect.correctionAt) / 1000;
+      effect.correction = decayProjectileVisualCorrection(
+        effect.correction,
+        elapsedSeconds,
+      );
+      effect.correctionAt = now;
+    }
+    return applyProjectileVisualCorrection(projectile, effect.correction);
+  });
+
+  for (let index = localProjectileEffects.length - 1; index >= 0; index -= 1) {
+    const effect = localProjectileEffects[index];
+    if (
+      effect.authoritativeId !== undefined &&
+      !authoritativeIds.has(effect.authoritativeId)
+    ) {
+      localProjectileEffects.splice(index, 1);
+    }
+  }
+  return rendered;
+}
+
+function renderLocalProjectileEffects(): RenderProjectile[] {
   const now = performance.now();
   const rendered: SnapshotProjectile[] = [];
   for (let index = localProjectileEffects.length - 1; index >= 0; index -= 1) {
     const effect = localProjectileEffects[index];
     const age = (now - effect.bornAt) / 1000;
+    if (effect.authoritativeId !== undefined) {
+      continue;
+    }
     if (age > effect.visualTtl) {
       localProjectileEffects.splice(index, 1);
       continue;
     }
-    const previousAge = Math.max(0, age - 1 / 120);
-    rendered.push({
-      id: effect.id,
-      ownerId: effect.ownerId,
-      x: effect.x + effect.vx * age,
-      y: effect.y + effect.vy * age + 0.5 * SIM_GRAVITY * effect.gravityScale * age * age,
-      previousX: effect.x + effect.vx * previousAge,
-      previousY:
-        effect.y +
-        effect.vy * previousAge +
-        0.5 * SIM_GRAVITY * effect.gravityScale * previousAge * previousAge,
-      radius: effect.radius,
-      weaponIndex: effect.weaponIndex,
-      weaponName: effect.weaponName,
-      bulletStyle: effect.bulletStyle,
-      color: effect.color,
-    });
+    rendered.push(localProjectileSnapshot(effect, now));
   }
   return rendered;
+}
+
+function localProjectileSnapshot(effect: LocalProjectileEffect, now: number): RenderProjectile {
+  const age = (now - effect.bornAt) / 1000;
+  const previousAge = Math.max(0, age - SOLDAT_TICK_SECONDS);
+  return {
+    id: effect.id,
+    ownerId: effect.ownerId,
+    fireId: effect.fireId,
+    pelletIndex: effect.pelletIndex,
+    x: effect.x + effect.vx * age,
+    y: effect.y + effect.vy * age + 0.5 * SIM_GRAVITY * effect.gravityScale * age * age,
+    previousX: effect.x + effect.vx * previousAge,
+    previousY:
+      effect.y +
+      effect.vy * previousAge +
+      0.5 * SIM_GRAVITY * effect.gravityScale * previousAge * previousAge,
+    radius: effect.radius,
+    weaponIndex: effect.weaponIndex,
+    weaponName: effect.weaponName,
+    bulletStyle: effect.bulletStyle,
+    color: effect.color,
+    // spawnLocalProjectileEffects already advanced the native creation tick.
+    ageTicks: 1 + age / SOLDAT_TICK_SECONDS,
+  };
 }
 
 function interpolatePlayers(): SnapshotPlayer[] {
   if (snapshotHistory.length < 2) {
     return snapshots.players;
   }
-  const targetTime = Date.now() - 95;
-  const afterIndex = snapshotHistory.findIndex((frame) => frame.receivedAt >= targetTime);
+  const targetTime = Date.now() + serverClockOffsetMs - INTERPOLATION_DELAY_MS;
+  const afterIndex = snapshotHistory.findIndex((frame) => frame.serverTime >= targetTime);
   if (afterIndex <= 0) {
     return snapshots.players;
   }
   const before = snapshotHistory[afterIndex - 1];
   const after = snapshotHistory[afterIndex];
-  const t = interpolationAmount(before.receivedAt, after.receivedAt, targetTime);
+  const t = interpolationAmount(before.serverTime, after.serverTime, targetTime);
   return after.players.map((next) => {
     const previous = before.players.find((player) => player.id === next.id);
     if (!previous) {
@@ -1224,6 +1785,10 @@ function interpolatePlayers(): SnapshotPlayer[] {
       vy: lerp(previous.vy, next.vy, t),
       aimX: lerp(previous.aimX, next.aimX, t),
       aimY: lerp(previous.aimY, next.aimY, t),
+      retainedPoint15X: lerp(previous.retainedPoint15X, next.retainedPoint15X, t),
+      retainedPoint15Y: lerp(previous.retainedPoint15Y, next.retainedPoint15Y, t),
+      retainedPoint16X: lerp(previous.retainedPoint16X, next.retainedPoint16X, t),
+      retainedPoint16Y: lerp(previous.retainedPoint16Y, next.retainedPoint16Y, t),
     };
   });
 }
@@ -1232,47 +1797,78 @@ function reconcileLocalPlayer(snapshot: SnapshotPlayer | undefined): void {
   if (!snapshot || !map) {
     return;
   }
-  if (!localPredicted) {
-    localPredicted = simPlayerFromSnapshot(snapshot);
-    return;
+  const reconciledAt = performance.now();
+  const authoritative = simPlayerFromSnapshot(snapshot);
+  pendingInputs = replayUnacknowledgedInputs(
+    authoritative,
+    map,
+    pendingInputs,
+    snapshot.inputSeq,
+    { gostekAnimations },
+  );
+  if (localPredicted) {
+    const lifeStateChanged =
+      (localPredicted.health <= 0) !== (authoritative.health <= 0);
+    const respawnBoundaryCrossed =
+      localPredicted.respawnCounter !== authoritative.respawnCounter &&
+      (localPredicted.respawnCounter === 0 || authoritative.respawnCounter === 0);
+    const tickFraction = localPredictionTickFraction(reconciledAt);
+    let previousVisualPosition = localRenderedPosition;
+    if (!previousVisualPosition) {
+      const position = interpolateCollisionResolvedPlayerPosition(
+        localPredicted,
+        map,
+        tickFraction,
+      );
+      previousVisualPosition = {
+        x: position.x + localVisualCorrection.x,
+        y: position.y + localVisualCorrection.y,
+      };
+    }
+    const reconciledVisualPosition = interpolateCollisionResolvedPlayerPosition(
+      authoritative,
+      map,
+      tickFraction,
+    );
+    localVisualCorrection = preserveReconciledVisualPosition(
+      previousVisualPosition,
+      reconciledVisualPosition,
+      lifeStateChanged || respawnBoundaryCrossed,
+    );
+  } else {
+    resetLocalPredictionRendering();
   }
-
-  const error = Math.hypot(localPredicted.x - snapshot.x, localPredicted.y - snapshot.y);
-  if (error > 95 || snapshot.health <= 0) {
-    localPredicted = simPlayerFromSnapshot(snapshot);
-    return;
-  }
-
-  localPredicted.x += (snapshot.x - localPredicted.x) * 0.18;
-  localPredicted.y += (snapshot.y - localPredicted.y) * 0.18;
-  localPredicted.vx += (snapshot.vx - localPredicted.vx) * 0.22;
-  localPredicted.vy += (snapshot.vy - localPredicted.vy) * 0.22;
-  localPredicted.health = snapshot.health;
-  localPredicted.jetFuel = snapshot.jetFuel;
-  localPredicted.onGround = snapshot.onGround;
-  localPredicted.weaponIndex = snapshot.weaponIndex;
-  localPredicted.ammoByWeapon[snapshot.weaponIndex] = snapshot.ammoInClip;
-  const weapon = weapons[snapshot.weaponIndex];
-  if (snapshot.reloading && weapon) {
-    localPredicted.reloadDuration = reloadSeconds(weapon);
-    localPredicted.reloadTimer = localPredicted.reloadDuration * (1 - snapshot.reloadProgress);
-    localPredicted.reloadWeaponIndex = snapshot.weaponIndex;
-    localPredicted.reloadAmmo = weapon.ammo;
-  } else if (!snapshot.reloading && localPredicted.reloadTimer > 0) {
-    localPredicted.reloadTimer = 0;
-    localPredicted.reloadDuration = 0;
-    localPredicted.reloadWeaponIndex = undefined;
-    localPredicted.reloadAmmo = 0;
+  localPredicted = authoritative;
+  if (lastLocalPredictionAt === 0) {
+    lastLocalPredictionAt = performance.now();
   }
 }
 
-function predictLocalPlayer(dt: number): void {
-  if (!localPredicted || !map) {
+function localPredictionTickFraction(now: number): number {
+  if (lastLocalPredictionAt <= 0) {
+    return 0;
+  }
+  return clamp(
+    (now - lastLocalPredictionAt) / (SOLDAT_TICK_SECONDS * 1000),
+    0,
+    1,
+  );
+}
+
+function resetLocalPredictionRendering(): void {
+  localVisualCorrection = { x: 0, y: 0 };
+  lastLocalPredictionAt = 0;
+  localRenderedPosition = undefined;
+}
+
+function predictLocalPlayer(sample: InputState): void {
+  if (!localPredicted || !map || localPredicted.health <= 0) {
     return;
   }
-  localPredicted.input = { ...input };
+  localPredicted.input = { ...sample };
   localPredicted.weaponIndex = selectedWeaponIndex;
-  stepPlayer(localPredicted, map, dt);
+  stepPlayer(localPredicted, map, SOLDAT_TICK_SECONDS, { gostekAnimations });
+  lastLocalPredictionAt = performance.now();
 }
 
 function predictLocalFire(): void {
@@ -1307,15 +1903,17 @@ function predictLocalFire(): void {
   }
 
   audio.play(fireSoundForWeapon(weapon), 1);
+  input.fireId += 1;
+  const fireId = input.fireId;
   const player = localPredictedRenderPlayer();
   addMuzzleFlashForPlayer(player, weapon.bulletStyle, player.x, player.y, weapon.name);
   addShellForPlayer(player, weapon.bulletStyle, player.x, player.y, weapon.name);
-  spawnLocalProjectileEffects(weapon);
+  spawnLocalProjectileEffects(weapon, fireId);
   recordPredictedLocalEvent("fire", weapon.index);
 }
 
-function spawnLocalProjectileEffects(weapon: WeaponDefinition): void {
-  if (!localPredicted) {
+function spawnLocalProjectileEffects(weapon: WeaponDefinition, fireId: number): void {
+  if (!localPredicted || !map) {
     return;
   }
   const visualPlayer: SimPlayer = {
@@ -1325,13 +1923,36 @@ function spawnLocalProjectileEffects(weapon: WeaponDefinition): void {
     reloadTimer: 0,
     ammoByWeapon: { ...localPredicted.ammoByWeapon, [weapon.index]: 1 },
   };
-  const projectiles = spawnProjectile(nextLocalProjectileId, visualPlayer, weapon);
+  const projectiles = spawnProjectile(
+    nextLocalProjectileId,
+    visualPlayer,
+    weapon,
+    gostekAnimations,
+    map,
+    fireId,
+  );
   nextLocalProjectileId -= Math.max(1, projectiles.length);
+  const visualDeltaX = (localRenderedPosition?.x ?? localPredicted.x) - localPredicted.x;
+  const visualDeltaY = (localRenderedPosition?.y ?? localPredicted.y) - localPredicted.y;
   for (const projectile of projectiles) {
+    // Native ServerLoop creates the bullet during Sprite.Update, then advances
+    // it through TBullet.Update/BulletParts Euler in that same 60 Hz tick.
+    if (!stepProjectile(projectile, map, SOLDAT_TICK_SECONDS)) {
+      continue;
+    }
+    // Reconciliation is render-only. Apply the same presentation offset to
+    // the local visual bullet so it leaves the avatar position actually shown
+    // on this frame without feeding that correction into authoritative state.
+    projectile.x += visualDeltaX;
+    projectile.y += visualDeltaY;
+    projectile.previousX += visualDeltaX;
+    projectile.previousY += visualDeltaY;
     localProjectileEffects.push({
       ...projectile,
       bornAt: performance.now(),
       visualTtl: localProjectileVisualTtl(projectile),
+      correction: { x: 0, y: 0, previousX: 0, previousY: 0 },
+      correctionAt: performance.now(),
     });
   }
   while (localProjectileEffects.length > 64) {
@@ -1348,19 +1969,29 @@ function localProjectileVisualTtl(projectile: SimProjectile): number {
     case 3:
       return 0.12;
     default:
-      return 0.18;
+      return 0.32;
   }
 }
 
 function localPredictedRenderPlayer(): EffectPlayer {
   const localSnapshot = snapshots.players.find((player) => player.id === localId);
-  return {
-    id: localId ?? localPredicted?.id ?? "",
-    x: localPredicted?.x ?? localSnapshot?.x ?? camera.x,
-    y: localPredicted?.y ?? localSnapshot?.y ?? camera.y,
-    aimX: input.aimX,
-    aimY: input.aimY,
-  };
+  if (!localPredicted) {
+    throw new Error("Local fire prediction requires a predicted player");
+  }
+  const rendered = snapshotFromLocalPlayer(localPredicted, localSnapshot);
+  const renderedX = localRenderedPosition?.x ?? localPredicted.x;
+  const renderedY = localRenderedPosition?.y ?? localPredicted.y;
+  const visualDeltaX = renderedX - rendered.x;
+  const visualDeltaY = renderedY - rendered.y;
+  rendered.x = renderedX;
+  rendered.y = renderedY;
+  rendered.retainedPoint15X += visualDeltaX;
+  rendered.retainedPoint15Y += visualDeltaY;
+  rendered.retainedPoint16X += visualDeltaX;
+  rendered.retainedPoint16Y += visualDeltaY;
+  rendered.aimX = input.aimX;
+  rendered.aimY = input.aimY;
+  return rendered;
 }
 
 function recordPredictedLocalEvent(
@@ -1407,14 +2038,17 @@ function simPlayerFromSnapshot(snapshot: SnapshotPlayer): SimPlayer {
     vy: snapshot.vy,
     radius: 14,
     health: snapshot.health,
+    respawnCounter: snapshot.respawnCounter,
     jetFuel: snapshot.jetFuel,
     onGround: snapshot.onGround,
-    groundNormalX: 0,
-    groundNormalY: -1,
-    groundPolyType: 0,
+    groundNormalX: snapshot.groundNormalX,
+    groundNormalY: snapshot.groundNormalY,
+    groundPolyType: snapshot.groundPolyType,
     jumpSustainTimer: 0,
     jumpDirection: 0,
-    wasJumping: input.jump,
+    wasJumping: snapshot.wasJumping,
+    wasRunningLeft: snapshot.wasRunningLeft,
+    proneDirection: snapshot.proneDirection,
     wasFiring: input.fire,
     fireCooldown: 0,
     weaponIndex: snapshot.weaponIndex,
@@ -1425,7 +2059,28 @@ function simPlayerFromSnapshot(snapshot: SnapshotPlayer): SimPlayer {
     reloadAmmo: snapshot.reloading && weapon ? weapon.ammo : 0,
     kills: snapshot.kills,
     deaths: snapshot.deaths,
-    input: { ...input },
+    legsAnimation: snapshot.legsAnimation,
+    legsFrame: snapshot.legsFrame,
+    legsFrameTick: snapshot.legsFrameTick,
+    bodyAnimation: snapshot.bodyAnimation,
+    bodyFrame: snapshot.bodyFrame,
+    bodyFrameTick: snapshot.bodyFrameTick,
+    retainedPoint15X: snapshot.retainedPoint15X,
+    retainedPoint15Y: snapshot.retainedPoint15Y,
+    retainedPoint16X: snapshot.retainedPoint16X,
+    retainedPoint16Y: snapshot.retainedPoint16Y,
+    forceX: snapshot.forceX,
+    forceY: snapshot.forceY,
+    simulationAccumulator: snapshot.simulationAccumulator,
+    simulationTick: snapshot.simulationTick,
+    direction: snapshot.direction,
+    input: {
+      ...input,
+      seq: snapshot.inputSeq,
+      weaponIndex: snapshot.weaponIndex,
+      aimX: snapshot.aimX,
+      aimY: snapshot.aimY,
+    },
   };
 }
 
@@ -1449,10 +2104,22 @@ function snapshotFromLocalPlayer(
     aimX: input.aimX,
     aimY: input.aimY,
     health: fallback?.health ?? player.health,
+    respawnCounter: fallback?.respawnCounter ?? 0,
     jetFuel: player.jetFuel,
     onGround: player.onGround,
+    groundNormalX: player.groundNormalX,
+    groundNormalY: player.groundNormalY,
+    groundPolyType: player.groundPolyType,
     jetting: input.jet && player.jetFuel > 0,
     inputSeq: input.seq,
+    forceX: player.forceX ?? 0,
+    forceY: player.forceY ?? 0,
+    simulationAccumulator: player.simulationAccumulator ?? 0,
+    simulationTick: player.simulationTick ?? 0,
+    direction: player.direction ?? (input.aimX >= player.x ? 1 : -1),
+    wasJumping: player.wasJumping,
+    wasRunningLeft: player.wasRunningLeft,
+    proneDirection: player.proneDirection,
     weaponIndex: player.weaponIndex,
     weaponName: weapon?.name ?? fallback?.weaponName ?? "Weapon",
     ammoInClip: predictedAmmo,
@@ -1461,6 +2128,16 @@ function snapshotFromLocalPlayer(
       player.reloadTimer > 0 ? reloadProgressForPlayer(player) : fallback?.reloadProgress ?? 0,
     kills: fallback?.kills ?? player.kills,
     deaths: fallback?.deaths ?? player.deaths,
+    legsAnimation: player.legsAnimation,
+    legsFrame: player.legsFrame,
+    legsFrameTick: player.legsFrameTick,
+    bodyAnimation: player.bodyAnimation,
+    bodyFrame: player.bodyFrame,
+    bodyFrameTick: player.bodyFrameTick,
+    retainedPoint15X: player.retainedPoint15X ?? fallback?.retainedPoint15X ?? player.x,
+    retainedPoint15Y: player.retainedPoint15Y ?? fallback?.retainedPoint15Y ?? player.y,
+    retainedPoint16X: player.retainedPoint16X ?? fallback?.retainedPoint16X ?? player.x,
+    retainedPoint16Y: player.retainedPoint16Y ?? fallback?.retainedPoint16Y ?? player.y,
   };
 }
 
@@ -1491,97 +2168,127 @@ function weaponIndexFromKey(code: string): number | undefined {
   return digit === 0 ? 9 : digit - 1;
 }
 
-function drawGostek(player: SnapshotPlayer, aimAngle: number, facing: number): void {
-  const damaged = player.health < 38;
-  const basePath = damaged ? "/assets/shared/gostek-gfx/ranny" : "/assets/shared/gostek-gfx";
-  const torso = drawableFor(`${basePath}/klata.png`);
-  const head = drawableFor(`${basePath}/morda.png`) ?? drawableFor("/assets/shared/gostek-gfx/morda.png");
-  const arm = drawableFor(`${basePath}/ramie.png`) ?? drawableFor("/assets/shared/gostek-gfx/ramie.png");
-  const forearm = drawableFor(`${basePath}/reka.png`) ?? drawableFor("/assets/shared/gostek-gfx/reka.png");
-  const thigh = drawableFor(`${basePath}/udo.png`) ?? drawableFor("/assets/shared/gostek-gfx/udo.png");
-  const leg = drawableFor(`${basePath}/noga.png`) ?? drawableFor("/assets/shared/gostek-gfx/noga.png");
-  const foot = drawableFor("/assets/shared/gostek-gfx/stopa.png");
-  const pose = gostekPose(player, aimAngle, facing);
+function drawGostek(player: SnapshotPlayer, direction: -1 | 1): void {
+  const pose = composeGostekSkeleton(
+    {
+      origin: { x: 0, y: 0 },
+      aim: { x: player.aimX - player.x, y: player.aimY - player.y },
+      direction,
+      position: gostekPositionForLegsAnimation(player.legsAnimation),
+      legs: { animation: player.legsAnimation, frame: player.legsFrame },
+      body: { animation: player.bodyAnimation, frame: player.bodyFrame },
+    },
+    gostekAnimations,
+  );
+  // Snapshot animation counters are already post-DoAnimation. Native weapon
+  // attachment and the following tick's Fire use the pre-DoAnimation skeleton
+  // points retained by the preceding Sprite.Update.
+  pose.points[14] = {
+    x: player.retainedPoint15X - player.x,
+    y: player.retainedPoint15Y - player.y,
+  };
+  pose.points[15] = {
+    x: player.retainedPoint16X - player.x,
+    y: player.retainedPoint16Y - player.y,
+  };
+  const records = createGostekCoreDrawRecords(pose, direction);
+  let equipmentDrawn = false;
+
+  for (const record of records) {
+    if (!equipmentDrawn && record.definition.equipmentLayer === "inFrontOfEquipment") {
+      drawHeldWeapon(player, pose, direction);
+      equipmentDrawn = true;
+    }
+    drawGostekCoreRecord(player, record);
+  }
+  if (!equipmentDrawn) {
+    drawHeldWeapon(player, pose, direction);
+  }
+}
+
+function drawGostekCoreRecord(
+  player: SnapshotPlayer,
+  record: GostekCoreDrawRecord,
+): void {
+  const path = `${GOSTEK_ASSET_ROOT}/${record.sprite}`;
+  const source = drawableFor(path);
+  if (!source) {
+    return;
+  }
+  const sprite =
+    record.definition.color === "main"
+      ? gostekTintFor(path, source, player.color) ?? source
+      : source;
 
   context.save();
-  context.scale(GOSTEK_RENDER_SCALE, GOSTEK_RENDER_SCALE);
-  context.translate(0, GOSTEK_RENDER_ORIGIN_Y);
-  context.globalAlpha = 0.96;
-  drawLimb(thigh, -4, 7, pose.leftThigh, GOSTEK_PART_SCALE);
-  drawLimb(leg, -5, 15, pose.leftLeg, GOSTEK_PART_SCALE);
-  drawLimb(foot, -5, 22, pose.leftFoot, GOSTEK_PART_SCALE);
-  drawLimb(thigh, 4, 8, pose.rightThigh, GOSTEK_PART_SCALE);
-  drawLimb(leg, 5, 16, pose.rightLeg, GOSTEK_PART_SCALE);
-  drawLimb(foot, 5, 23, pose.rightFoot, GOSTEK_PART_SCALE);
-
-  tintUnderlay(player.color, -7, -9, 14, 20);
-  drawCentered(torso, 0, -2, GOSTEK_PART_SCALE, pose.torso);
-  drawCentered(head, 0, -18, GOSTEK_PART_SCALE, pose.head);
-
-  drawLimb(arm, 4, -6, pose.frontArm, GOSTEK_PART_SCALE);
-  drawLimb(forearm, 10, -5, pose.frontForearm, GOSTEK_PART_SCALE);
-  drawLimb(arm, -3, -5, pose.backArm, GOSTEK_PART_SCALE);
+  context.translate(record.x, record.y);
+  context.rotate(record.rotation);
+  context.scale(
+    record.scaleX * SOLDAT_DEFAULT_TEXTURE_SCALE,
+    record.scaleY * SOLDAT_DEFAULT_TEXTURE_SCALE,
+  );
+  context.drawImage(
+    sprite,
+    -record.pivotX * drawableWidth(sprite),
+    -record.pivotY * drawableHeight(sprite),
+  );
   context.restore();
 }
 
-function gostekPose(player: SnapshotPlayer, aimAngle: number, facing: number): GostekPose {
-  const localVx = player.vx * facing;
-  const runAmount = player.onGround ? clamp(Math.abs(localVx) / 260, 0, 1) : 0;
-  const cycle = Math.sin(Date.now() / 64 + player.x * 0.03) * runAmount;
-  const runDirection = localVx >= 0 ? 1 : -1;
-  const airborne = !player.onGround;
-  const fly = airborne ? clamp(player.vy / 650, -1, 1) : 0;
-  const torso = clamp(localVx / 650, -0.18, 0.18) + (airborne ? fly * 0.12 : 0);
-  const pose: GostekPose = {
-    leftThigh: -0.2 + cycle * 0.7 * runDirection,
-    leftLeg: 0.16 - cycle * 0.5 * runDirection,
-    leftFoot: 0.04 + cycle * 0.25 * runDirection,
-    rightThigh: 0.2 - cycle * 0.7 * runDirection,
-    rightLeg: -0.16 + cycle * 0.5 * runDirection,
-    rightFoot: 0.04 - cycle * 0.25 * runDirection,
-    torso,
-    head: torso * -0.35,
-    frontArm: aimAngle * 0.45 + torso * 0.2,
-    frontForearm: aimAngle + torso * 0.25,
-    backArm: -0.45 + aimAngle * 0.25 - torso * 0.25,
-  };
-
-  if (airborne) {
-    const tuck = player.jetting ? -0.25 : clamp(-fly, -0.2, 0.45);
-    pose.leftThigh = -0.42 + tuck;
-    pose.leftLeg = 0.55 + fly * 0.22;
-    pose.leftFoot = 0.18 + fly * 0.12;
-    pose.rightThigh = 0.38 - tuck * 0.25;
-    pose.rightLeg = -0.08 + fly * 0.28;
-    pose.rightFoot = -0.05 + fly * 0.1;
-    if (player.jetting) {
-      pose.leftThigh += 0.45;
-      pose.rightThigh += 0.38;
-      pose.leftLeg -= 0.25;
-      pose.rightLeg -= 0.18;
-    }
+function gostekTintFor(
+  path: string,
+  source: CanvasImageSource,
+  color: string,
+): HTMLCanvasElement | undefined {
+  const width = drawableWidth(source);
+  const height = drawableHeight(source);
+  const cacheKey = `${path}:${color}:${width}x${height}`;
+  if (gostekTintCache.has(cacheKey)) {
+    return gostekTintCache.get(cacheKey);
   }
 
-  return pose;
+  const tinted = document.createElement("canvas");
+  tinted.width = width;
+  tinted.height = height;
+  const tintContext = tinted.getContext("2d");
+  if (!tintContext) {
+    gostekTintCache.set(cacheKey, undefined);
+    return undefined;
+  }
+  tintContext.drawImage(source, 0, 0);
+  tintContext.globalCompositeOperation = "multiply";
+  tintContext.fillStyle = color;
+  tintContext.fillRect(0, 0, width, height);
+  tintContext.globalCompositeOperation = "destination-in";
+  tintContext.drawImage(source, 0, 0);
+  gostekTintCache.set(cacheKey, tinted);
+  return tinted;
 }
 
-function drawHeldWeapon(player: SnapshotPlayer, aimAngle: number): void {
-  const sprite = weaponSprite(player.weaponName);
+function drawHeldWeapon(
+  player: SnapshotPlayer,
+  pose: GostekSkeletonPose,
+  direction: -1 | 1,
+): void {
+  const record = heldWeaponDrawRecord(player.weaponName, pose, direction);
+  const sprite = weaponSprite(player.weaponName, record.flipped);
   const geometry = weaponGeometry(player.weaponName);
   context.save();
-  context.translate(HELD_WEAPON_ANCHOR.x, HELD_WEAPON_ANCHOR.y);
-  context.rotate(aimAngle);
+  context.translate(record.x, record.y);
+  context.rotate(record.rotation);
   if (sprite) {
+    const width = drawableWidth(sprite) * SOLDAT_DEFAULT_TEXTURE_SCALE;
+    const height = drawableHeight(sprite) * SOLDAT_DEFAULT_TEXTURE_SCALE;
     context.drawImage(
       sprite,
-      -geometry.width * geometry.anchorX,
-      -geometry.height * geometry.anchorY,
-      geometry.width,
-      geometry.height,
+      -width * record.pivotX,
+      -height * record.pivotY,
+      width,
+      height,
     );
   } else {
     context.strokeStyle = "#2c2925";
-    context.lineWidth = 5 / camera.zoom;
+    context.lineWidth = 5 / projection.scale;
     context.beginPath();
     context.moveTo(0, 0);
     context.lineTo(geometry.width, 0);
@@ -1683,66 +2390,20 @@ function drawJetTrails(viewBounds: Bounds): void {
   }
 }
 
-function drawLimb(
-  sprite: CanvasImageSource | undefined,
-  x: number,
-  y: number,
-  rotation: number,
-  scaleX: number,
-  scaleY = scaleX,
-): void {
-  if (!sprite) {
-    return;
-  }
-  context.save();
-  context.translate(x, y);
-  context.rotate(rotation);
-  const width = drawableWidth(sprite) * scaleX;
-  const height = drawableHeight(sprite) * scaleY;
-  context.drawImage(sprite, -width / 2, -height / 2, width, height);
-  context.restore();
-}
-
-function drawCentered(
-  sprite: CanvasImageSource | undefined,
-  x: number,
-  y: number,
-  scaleX: number,
-  rotation: number,
-  scaleY = scaleX,
-): void {
-  if (!sprite) {
-    return;
-  }
-  context.save();
-  context.translate(x, y);
-  context.rotate(rotation);
-  const width = drawableWidth(sprite) * scaleX;
-  const height = drawableHeight(sprite) * scaleY;
-  context.drawImage(sprite, -width / 2, -height / 2, width, height);
-  context.restore();
-}
-
-function tintUnderlay(color: string, x: number, y: number, width: number, height: number): void {
-  context.save();
-  context.globalAlpha = 0.34;
-  context.fillStyle = color;
-  context.beginPath();
-  context.roundRect(x, y, width, height, 5);
-  context.fill();
-  context.restore();
-}
-
-function runCycle(player: SnapshotPlayer): number {
-  if (!player.onGround || Math.abs(player.vx) < 30) {
-    return 0;
-  }
-  return Math.sin(Date.now() / 70) * 0.28;
-}
-
-function weaponSprite(name: string): CanvasImageSource | undefined {
+function weaponSprite(name: string, flipped = false): CanvasImageSource | undefined {
   const file = weaponSpriteFile(name);
-  return file ? drawableFor(`/assets/shared/weapons-gfx/${file}`) : undefined;
+  if (!file) {
+    return undefined;
+  }
+  const resolved = flipped ? flippedWeaponSpriteFile(file) : file;
+  return drawableFor(`/assets/shared/weapons-gfx/${resolved}`);
+}
+
+function flippedWeaponSpriteFile(file: string): string {
+  if (file === "knife.png" || file === "chainsaw.png") {
+    return file.replace(/\.png$/i, "2.png");
+  }
+  return file.replace(/\.png$/i, "-2.png");
 }
 
 function weaponSpriteFile(name: string): string | undefined {
@@ -1825,21 +2486,6 @@ function weaponFireSpriteFile(name: string): string | undefined {
   }
 }
 
-function weaponFireScale(name: string): number {
-  switch (name) {
-    case "Barret M82A1":
-    case "M72 LAW":
-      return 0.34;
-    case "XM214 Minigun":
-      return 0.3;
-    case "Desert Eagles":
-    case "HK MP5":
-      return 0.46;
-    default:
-      return 0.38;
-  }
-}
-
 function projectileSprite(projectile: SnapshotProjectile): CanvasImageSource | undefined {
   const file = projectileSpriteFile(projectile);
   return drawableFor(`/assets/shared/weapons-gfx/${file}`);
@@ -1895,8 +2541,34 @@ function plainBulletSpriteFile(weaponName: string): string {
 
 function addMuzzleFlash(event: ServerGameEvent): void {
   const player = snapshots.players.find((candidate) => candidate.id === event.playerId);
-  addMuzzleFlashForPlayer(player, event.bulletStyle ?? 1, event.x, event.y, event.weaponName);
+  const weaponPose =
+    event.weaponPoint15X !== undefined &&
+    event.weaponPoint15Y !== undefined &&
+    event.weaponPoint16X !== undefined &&
+    event.weaponPoint16Y !== undefined &&
+    event.direction !== undefined
+      ? {
+          point15: { x: event.weaponPoint15X, y: event.weaponPoint15Y },
+          point16: { x: event.weaponPoint16X, y: event.weaponPoint16Y },
+          direction: event.direction,
+        }
+      : undefined;
+  addMuzzleFlashForPlayer(
+    player,
+    event.bulletStyle ?? 1,
+    event.x,
+    event.y,
+    event.weaponName,
+    true,
+    weaponPose,
+  );
 }
+
+type WeaponEffectPose = {
+  point15: Vec2;
+  point16: Vec2;
+  direction: -1 | 1;
+};
 
 function addMuzzleFlashForPlayer(
   player: EffectPlayer | undefined,
@@ -1904,24 +2576,52 @@ function addMuzzleFlashForPlayer(
   fallbackX = player?.x ?? camera.x,
   fallbackY = player?.y ?? camera.y,
   weaponName?: string,
+  authoritativeOrigin = false,
+  explicitWeaponPose?: WeaponEffectPose,
 ): void {
   const direction = player
-    ? normalize({ x: player.aimX - player.x, y: player.aimY - player.y })
+    ? bulletStyle === 11
+      ? normalize({
+          x: player.retainedPoint15X - player.retainedPoint16X,
+          y: player.retainedPoint15Y - player.retainedPoint16Y,
+        })
+      : normalize({
+          x: player.aimX - player.retainedPoint15X,
+          y: player.aimY - player.retainedPoint15Y,
+        })
     : { x: 1, y: 0 };
-  const origin = player
-    ? fireOriginForEffectPlayer(player, weaponName)
+  const origin = player && !authoritativeOrigin
+    ? fireOriginForEffectPlayer(player)
     : { x: fallbackX, y: fallbackY };
   const fireSprite = weaponName === undefined ? undefined : weaponFireSpriteFile(weaponName);
-  if (fireSprite) {
+  const weaponPose = explicitWeaponPose ?? (player
+    ? {
+        point15: { x: player.retainedPoint15X, y: player.retainedPoint15Y },
+        point16: { x: player.retainedPoint16X, y: player.retainedPoint16Y },
+        direction: player.direction,
+      }
+    : undefined);
+  const fireRecord = weaponPose
+    ? weaponFireDrawRecord(
+        weaponName,
+        weaponPose.point15,
+        weaponPose.point16,
+        weaponPose.direction,
+      )
+    : undefined;
+  if (fireSprite && fireRecord) {
     addVisualEffect({
       kind: "weaponFire",
-      x: origin.x,
-      y: origin.y,
+      x: fireRecord.x,
+      y: fireRecord.y,
       bornAt: Date.now(),
-      duration: bulletStyle === 5 ? 180 : 80,
-      angle: Math.atan2(direction.y, direction.x),
+      duration: SOLDAT_TICK_SECONDS * 1000,
+      angle: fireRecord.rotation,
       spritePath: `/assets/shared/weapons-gfx/${fireSprite}`,
-      scale: weaponFireScale(weaponName ?? ""),
+      scale: SOLDAT_DEFAULT_TEXTURE_SCALE,
+      pivotX: fireRecord.pivotX,
+      pivotY: fireRecord.pivotY,
+      scaleY: fireRecord.scaleY,
     });
     return;
   }
@@ -1951,7 +2651,7 @@ function addShellForPlayer(
     return;
   }
   const shellPath = shellSpritePath(weaponName, bulletStyle);
-  const origin = fireOriginForEffectPlayer(player, weaponName);
+  const origin = fireOriginForEffectPlayer(player);
   pushShell(player, origin.x, origin.y, shellPath, 1);
   if (weaponName === "Desert Eagles") {
     pushShell(
@@ -1964,14 +2664,24 @@ function addShellForPlayer(
   }
 }
 
-function fireOriginForEffectPlayer(player: EffectPlayer, weaponName: string | undefined): Vec2 {
+function fireOriginForEffectPlayer(player: EffectPlayer): Vec2 {
   return fireOriginForPlayer(
     {
       x: player.x,
       y: player.y,
+      direction: player.direction,
+      legsAnimation: player.legsAnimation,
+      legsFrame: player.legsFrame,
+      bodyAnimation: player.bodyAnimation,
+      bodyFrame: player.bodyFrame,
+      firePoint15X: player.retainedPoint15X,
+      firePoint15Y: player.retainedPoint15Y,
+      firePoint16X: player.retainedPoint16X,
+      firePoint16Y: player.retainedPoint16Y,
       input: { aimX: player.aimX, aimY: player.aimY },
     },
-    weaponName,
+    gostekAnimations,
+    map,
   );
 }
 
@@ -2048,13 +2758,58 @@ function drawShells(viewBounds: Bounds): void {
   }
 }
 
+function drawWorldParticles(viewBounds: Bounds): void {
+  const now = Date.now();
+  for (let index = worldParticles.length - 1; index >= 0; index -= 1) {
+    const particle = worldParticles[index];
+    const elapsed = now - particle.bornAt;
+    const t = elapsed / particle.duration;
+    if (t >= 1) {
+      worldParticles.splice(index, 1);
+      continue;
+    }
+    const age = elapsed / 1000;
+    const drag = Math.max(0, 1 - particle.drag * t);
+    const x = particle.x + particle.vx * age * drag;
+    const y = particle.y + particle.vy * age * drag + 0.5 * particle.gravity * age * age;
+    if (!pointInBounds(x, y, viewBounds, 96)) {
+      continue;
+    }
+    const sprite = drawableFor(particle.spritePath);
+    context.save();
+    context.translate(x, y);
+    context.rotate((particle.angle ?? 0) + particle.spin * age);
+    context.globalAlpha = particle.kind === "smoke" || particle.kind === "dust" ? (1 - t) * 0.45 : 1 - t * 0.25;
+    if (particle.kind === "smoke") {
+      context.globalCompositeOperation = "source-over";
+    }
+    if (sprite) {
+      const growth = 1 + t * (particle.kind === "smoke" ? 1.7 : 0.55);
+      const width = drawableWidth(sprite) * particle.scale * growth;
+      const height = drawableHeight(sprite) * particle.scale * growth;
+      context.drawImage(sprite, -width / 2, -height / 2, width, height);
+    } else {
+      context.fillStyle = particle.kind === "blood" ? "#8d1212" : "rgba(170, 145, 108, 0.75)";
+      context.beginPath();
+      context.arc(0, 0, 4 * particle.scale * (1 + t), 0, Math.PI * 2);
+      context.fill();
+    }
+    context.restore();
+  }
+}
+
 function drawVisualEffects(viewBounds: Bounds): void {
   const now = Date.now();
   for (let index = visualEffects.length - 1; index >= 0; index -= 1) {
     const effect = visualEffects[index];
     const elapsed = now - effect.bornAt;
     const t = elapsed / effect.duration;
-    if (t >= 1) {
+    // A one-native-tick fire overlay can arrive just after a browser frame.
+    // Keep it for one actual draw in that case, then retire it immediately.
+    if (
+      t >= 1 &&
+      (effect.kind !== "weaponFire" || effect.drawn || elapsed > 1000)
+    ) {
       visualEffects.splice(index, 1);
       continue;
     }
@@ -2079,11 +2834,34 @@ function drawVisualEffects(viewBounds: Bounds): void {
         break;
       case "weaponFire":
         if (effect.spritePath) {
-          drawSpriteEffect(effect, effect.spritePath, effect.scale ?? 0.42, 1 - t);
+          effect.drawn = drawWeaponFireEffect(effect, effect.spritePath);
         }
         break;
     }
   }
+}
+
+function drawWeaponFireEffect(effect: VisualEffect, path: string): boolean {
+  const sprite = drawableFor(path);
+  if (!sprite) {
+    return false;
+  }
+  const scale = effect.scale ?? SOLDAT_DEFAULT_TEXTURE_SCALE;
+  const width = drawableWidth(sprite) * scale;
+  const height = drawableHeight(sprite) * scale;
+  context.save();
+  context.translate(effect.x, effect.y);
+  context.rotate(effect.angle ?? 0);
+  context.scale(1, effect.scaleY ?? 1);
+  context.drawImage(
+    sprite,
+    -width * (effect.pivotX ?? 0),
+    -height * (effect.pivotY ?? 0),
+    width,
+    height,
+  );
+  context.restore();
+  return true;
 }
 
 function drawExplosionEffect(effect: VisualEffect, t: number): void {
@@ -2094,7 +2872,7 @@ function drawExplosionEffect(effect: VisualEffect, t: number): void {
   context.translate(effect.x, effect.y);
   context.globalAlpha = Math.max(0, 0.38 - t * 0.32);
   context.strokeStyle = `rgba(255, 238, 185, ${0.65 - t * 0.5})`;
-  context.lineWidth = (2.5 + t * 2.5) / camera.zoom;
+  context.lineWidth = (2.5 + t * 2.5) / projection.scale;
   context.beginPath();
   context.arc(0, 0, 14 + t * 54, 0, Math.PI * 2);
   context.stroke();
@@ -2176,6 +2954,21 @@ function spatialVolume(x: number, y: number): number {
 
 async function preloadRenderAssets(): Promise<void> {
   await Promise.allSettled(PRELOADED_DRAWABLE_PATHS.map((path) => preloadDrawable(path)));
+}
+
+async function loadGostekAnimations(): Promise<GostekAnimationLibrary> {
+  const entries = Object.entries(SOLDAT_ANIMATION_POA_FILES);
+  const loaded = await Promise.all(
+    entries.map(async ([animation, file]) => {
+      const path = `${GOSTEK_ANIMATION_ROOT}/${file}`;
+      const response = await fetch(path);
+      if (!response.ok) {
+        throw new Error(`${path} returned ${response.status}`);
+      }
+      return [animation, parsePoaAnimation(await response.text())] as const;
+    }),
+  );
+  return Object.fromEntries(loaded) as GostekAnimationLibrary;
 }
 
 function preloadDrawable(path: string, colorKey = false): Promise<void> {
@@ -2333,9 +3126,9 @@ function drawableHeight(drawable: CanvasImageSource): number {
 
 function updateMouseWorld(): void {
   mouse.worldX =
-    (mouse.x - projection.offsetX - projection.viewportWidth / 2) / camera.zoom + camera.x;
+    (mouse.x - projection.offsetX - projection.viewportWidth / 2) / projection.scale + camera.x;
   mouse.worldY =
-    (mouse.y - projection.offsetY - projection.viewportHeight / 2) / camera.zoom + camera.y;
+    (mouse.y - projection.offsetY - projection.viewportHeight / 2) / projection.scale + camera.y;
 }
 
 function visibleWorldBounds(margin = 0): Bounds {
@@ -2419,6 +3212,7 @@ function lerp(a: number, b: number, t: number): number {
 
 type SnapshotFrame = {
   receivedAt: number;
+  serverTime: number;
   players: SnapshotPlayer[];
   projectiles: SnapshotProjectile[];
 };
@@ -2429,27 +3223,7 @@ type PredictedLocalEvent = {
   createdAt: number;
 };
 
-type EffectPlayer = {
-  id?: string;
-  x: number;
-  y: number;
-  aimX: number;
-  aimY: number;
-};
-
-type GostekPose = {
-  leftThigh: number;
-  leftLeg: number;
-  leftFoot: number;
-  rightThigh: number;
-  rightLeg: number;
-  rightFoot: number;
-  torso: number;
-  head: number;
-  frontArm: number;
-  frontForearm: number;
-  backArm: number;
-};
+type EffectPlayer = SnapshotPlayer;
 
 type MapEdge = {
   x: number;
@@ -2476,6 +3250,10 @@ type VisualEffect = {
   angle?: number;
   spritePath?: string;
   scale?: number;
+  pivotX?: number;
+  pivotY?: number;
+  scaleY?: -1 | 1;
+  drawn?: boolean;
 };
 
 type ShellEffect = {
@@ -2491,6 +3269,14 @@ type ShellEffect = {
 type LocalProjectileEffect = SimProjectile & {
   bornAt: number;
   visualTtl: number;
+  authoritativeId?: number;
+  correction: ProjectileVisualCorrection;
+  correctionAt: number;
+};
+
+type RenderProjectile = SnapshotProjectile & {
+  /** Client-only native age, including the creation tick. */
+  ageTicks?: number;
 };
 
 type JetTrailEffect = {
@@ -2502,6 +3288,22 @@ type JetTrailEffect = {
   duration: number;
   scale: number;
   flame: boolean;
+};
+
+type WorldParticle = {
+  kind: "blood" | "smoke" | "dirt" | "dust";
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  bornAt: number;
+  duration: number;
+  gravity: number;
+  drag: number;
+  scale: number;
+  spin: number;
+  spritePath: string;
+  angle?: number;
 };
 
 type ImageAsset = {
@@ -2650,67 +3452,142 @@ class AudioManager {
   }
 }
 
+const WEBTRANSPORT_RETRY_COOLDOWN_MS = 15_000;
+
 class NetClient {
   private socket: WebSocket | undefined;
-  private wtWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
-  private readonly encoder = new TextEncoder();
-  private readonly decoder = new TextDecoder();
+  private transport: WebTransport | undefined;
+  private reliableWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
+  private datagramWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
+  private reliableWrite = Promise.resolve();
+  private readonly snapshotFragments = new SnapshotFragmentReassembler();
+  private reconnectTimer: number | undefined;
+  private webTransportCooldownUntil = 0;
+  private connectInProgress = false;
 
   constructor(
+    private readonly transportConfig: WebTransportConfigResponse,
     private readonly onMessage: (message: ServerMessage) => void,
     private readonly onStatus: (status: string) => void,
+    private readonly onConnected: () => void,
   ) {}
 
   async connect(): Promise<void> {
-    this.onStatus("connecting");
-    if (this.shouldTryWebTransport()) {
+    if (this.connectInProgress) {
+      return;
+    }
+    this.connectInProgress = true;
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    try {
+      this.onStatus("connecting");
+      if (this.shouldTryWebTransport()) {
+        try {
+          await this.connectWebTransport();
+          if (!this.transport) {
+            throw new Error("WebTransport closed during setup");
+          }
+          this.onStatus("webtransport");
+          this.onConnected();
+          return;
+        } catch (error) {
+          console.info("WebTransport unavailable, falling back to WebSocket", error);
+          this.beginWebTransportCooldown();
+          this.clearWebTransport();
+        }
+      }
       try {
-        await this.connectWebTransport();
-        this.onStatus("webtransport");
-        return;
+        await this.connectWebSocket();
+        this.onStatus("websocket");
+        this.onConnected();
       } catch (error) {
-        console.info("WebTransport unavailable, falling back to WebSocket", error);
+        console.info("WebSocket unavailable", error);
+        this.scheduleReconnect();
+      }
+    } finally {
+      this.connectInProgress = false;
+      if (!this.transport && !this.socket && this.reconnectTimer === undefined) {
+        this.scheduleReconnect();
       }
     }
-    await this.connectWebSocket();
-    this.onStatus("websocket");
   }
 
   send(message: ClientMessage): void {
-    const payload = JSON.stringify(message);
-    if (this.wtWriter) {
-      void this.wtWriter.write(this.encoder.encode(payload));
+    if (this.reliableWriter && this.datagramWriter) {
+      if (deliveryForClientMessage(message) === "unreliable") {
+        // A newer input completely supersedes an older queued input.
+        if ((this.datagramWriter.desiredSize ?? 1) > 0) {
+          void this.datagramWriter.write(encodeDatagramMessage(message)).catch(() => undefined);
+        }
+      } else {
+        const frame = encodeReliableMessage(message);
+        const transport = this.transport;
+        const writer = this.reliableWriter;
+        this.reliableWrite = this.reliableWrite
+          .then(() => writer.write(frame))
+          .then(() => undefined)
+          .catch((error) => {
+            if (transport && this.transport === transport) {
+              console.warn("WebTransport reliable write failed", error);
+              this.handleWebTransportFailure(transport);
+            }
+          });
+      }
       return;
     }
     if (this.socket?.readyState === WebSocket.OPEN) {
-      this.socket.send(payload);
+      this.socket.send(JSON.stringify(message));
     }
   }
 
   private shouldTryWebTransport(): boolean {
-    const params = new URLSearchParams(location.search);
-    return "WebTransport" in window && (location.protocol === "https:" || params.get("wt") === "1");
+    return (
+      this.transportConfig.enabled &&
+      "WebTransport" in window &&
+      Date.now() >= this.webTransportCooldownUntil
+    );
   }
 
   private async connectWebTransport(): Promise<void> {
     const WebTransportCtor = (window as unknown as { WebTransport: typeof WebTransport })
       .WebTransport;
-    const protocol = location.protocol === "https:" ? "https:" : "https:";
-    const url = `${protocol}//${location.hostname}:4433/wt`;
-    const transport = new WebTransportCtor(url);
-    await transport.ready;
-
-    this.wtWriter = transport.datagrams.writable.getWriter();
-    const reader = transport.datagrams.readable.getReader();
-    void (async () => {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) {
-          break;
+    const port = this.transportConfig.port ?? 4433;
+    const path = this.transportConfig.path ?? "/wt";
+    const url =
+      this.transportConfig.url ?? `https://${location.hostname}:${port}${path}`;
+    const options = this.transportConfig.certificateHash
+      ? {
+          serverCertificateHashes: [
+            {
+              algorithm: "sha-256",
+              value: decodeBase64(this.transportConfig.certificateHash),
+            },
+          ],
         }
-        this.readPacket(this.decoder.decode(value));
-      }
-    })();
+      : undefined;
+    const transport = new WebTransportCtor(url, options);
+    this.transport = transport;
+    await withTimeout(transport.ready, 5_000, "WebTransport handshake timed out");
+
+    const reliableStream = await transport.createBidirectionalStream();
+    this.reliableWriter = reliableStream.writable.getWriter();
+    const datagrams = transport.datagrams as typeof transport.datagrams & {
+      createWritable?: () => WritableStream<Uint8Array>;
+      writable?: WritableStream<Uint8Array>;
+    };
+    const datagramWritable = datagrams.createWritable?.() ?? datagrams.writable;
+    if (!datagramWritable) {
+      throw new Error("WebTransport datagram writer unavailable");
+    }
+    this.datagramWriter = datagramWritable.getWriter();
+    void this.consumeReliableMessages(reliableStream.readable, transport);
+    void this.consumeDatagrams(transport.datagrams.readable, transport);
+    void transport.closed.then(
+      () => this.handleWebTransportClosed(transport),
+      () => this.handleWebTransportClosed(transport),
+    );
   }
 
   private async connectWebSocket(): Promise<void> {
@@ -2724,14 +3601,127 @@ class NetClient {
     });
     socket.addEventListener("message", (event) => this.readPacket(String(event.data)));
     socket.addEventListener("close", () => {
-      this.onStatus("offline");
-      setTimeout(() => {
-        if (this.socket === socket) {
-          void this.connect();
-        }
-      }, 900);
+      if (this.socket === socket) {
+        this.socket = undefined;
+        this.scheduleReconnect();
+      }
     });
     this.socket = socket;
+  }
+
+  private async consumeReliableMessages(
+    readable: ReadableStream<Uint8Array>,
+    transport: WebTransport,
+  ): Promise<void> {
+    const decoder = new ReliableMessageDecoder<ServerMessage>();
+    const reader = readable.getReader();
+    let failure: unknown;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (this.transport !== transport) {
+          return;
+        }
+        if (done) {
+          failure = new Error("WebTransport reliable stream ended");
+          break;
+        }
+        for (const message of decoder.push(value)) {
+          this.onMessage(message);
+        }
+      }
+    } catch (error) {
+      if (this.transport === transport) {
+        console.warn("WebTransport reliable stream failed", error);
+        failure = error;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (failure && this.transport === transport) {
+      this.handleWebTransportFailure(transport);
+    }
+  }
+
+  private async consumeDatagrams(
+    readable: ReadableStream<Uint8Array>,
+    transport: WebTransport,
+  ): Promise<void> {
+    const decoder = new TextDecoder();
+    const snapshotFragments = this.snapshotFragments;
+    const reader = readable.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done || this.transport !== transport) {
+          return;
+        }
+        if (isSnapshotDatagram(value) || isSnapshotFragmentDatagram(value)) {
+          try {
+            const snapshot = snapshotFragments.push(value);
+            if (snapshot) {
+              this.onMessage(decodeSnapshotDatagram(snapshot));
+            }
+          } catch (error) {
+            console.warn("Bad binary snapshot", error);
+          }
+        } else {
+          this.readPacket(decoder.decode(value));
+        }
+      }
+    } catch (error) {
+      if (this.transport === transport) {
+        console.warn("WebTransport datagram reader failed", error);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  private handleWebTransportClosed(transport: WebTransport): void {
+    this.handleWebTransportFailure(transport);
+  }
+
+  private handleWebTransportFailure(transport: WebTransport): void {
+    if (this.transport !== transport) {
+      return;
+    }
+    this.beginWebTransportCooldown();
+    this.clearWebTransport();
+    // If setup is still in progress, connect() will immediately take its
+    // WebSocket fallback branch. Otherwise schedule exactly one reconnect.
+    if (!this.connectInProgress) {
+      this.scheduleReconnect();
+    }
+  }
+
+  private beginWebTransportCooldown(): void {
+    this.webTransportCooldownUntil = Date.now() + WEBTRANSPORT_RETRY_COOLDOWN_MS;
+  }
+
+  private clearWebTransport(): void {
+    const transport = this.transport;
+    this.transport = undefined;
+    this.reliableWriter = undefined;
+    this.datagramWriter = undefined;
+    this.reliableWrite = Promise.resolve();
+    this.snapshotFragments.reset();
+    try {
+      transport?.close();
+    } catch {
+      // A failed handshake can already have closed the session.
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== undefined) {
+      return;
+    }
+    this.onStatus("offline");
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = undefined;
+      void this.connect();
+    }, 900);
   }
 
   private readPacket(packet: string): void {
@@ -2739,6 +3729,26 @@ class NetClient {
       this.onMessage(JSON.parse(packet) as ServerMessage);
     } catch (error) {
       console.warn("Bad server packet", error);
+    }
+  }
+}
+
+function decodeBase64(value: string): Uint8Array {
+  return Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timeout: number | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timeout = window.setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeout !== undefined) {
+      clearTimeout(timeout);
     }
   }
 }

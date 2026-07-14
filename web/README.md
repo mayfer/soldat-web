@@ -1,34 +1,106 @@
 # Soldat Web Port
 
-This is a first playable browser port shell for the downloaded Soldat base content. The local checkout only contains `soldat-base-master` assets and maps, not the original native engine source, so this port starts with the reusable game data:
+An unofficial browser port that is being transliterated against OpenSoldat 1.8
+revision `967097b7623f6e8b24b3bc7ad10d97a9367a99f0`, with base content `v0.2`.
+The parity rule is simple: source behavior and data win over browser-specific
+reinvention.
 
-- parses `.pms` maps directly from `soldat-base-master/shared/maps`
-- renders terrain and scenery in Canvas
-- runs a Bun TypeScript authoritative game server
-- uses WebSocket networking everywhere by default
-- can enable WebTransport when the optional HTTP/3 package and TLS certs are present
+## Prerequisites
+
+- [Bun](https://bun.sh/) for the authoritative server and browser bundle
+- OpenSSL for a short-lived local WebTransport certificate
+- the OpenSoldat base and reference-source checkouts beside this directory
+
+The existing local checkouts are used automatically. To fetch the pinned
+versions into an otherwise empty parent directory:
+
+```sh
+cd web
+./scripts/fetch-upstream.sh
+bun install
+```
+
+Override their locations with `SOLDAT_BASE_ROOT` and `SOLDAT_SOURCE_ROOT`.
+See `.env.example` for the complete local configuration.
 
 ## Run
+
+The normal development command starts the Bun room server and its native
+HTTP/3/WebTransport listener. It generates (then reuses) a 13-day P-256
+development certificate under the system temporary directory:
 
 ```sh
 cd web
 bun run dev
 ```
 
-Open `http://127.0.0.1:3000`.
+Open `http://localhost:3000`. The transport indicator should say
+`webtransport`; if QUIC cannot connect, the same client falls back to WebSocket.
+For a deliberate WebSocket-only run:
 
-## WebTransport
+```sh
+bun run dev:ws
+```
 
-Browsers require secure contexts for WebTransport. The server has an optional WebTransport listener that is disabled unless the optional dependency and certificate paths are available:
+For a separately managed/public endpoint, set `WT_CERT_FILE`, `WT_KEY_FILE`,
+`WT_PORT`, and `WT_PUBLIC_URL` before starting the server. The default helper
+advertises `127.0.0.1` deliberately because its native listener is IPv4.
+
+WebTransport certificate hashes require an ECDSA P-256 certificate whose
+validity is no more than 14 days. Production deployment should give the native
+HTTP/3 listener an intentionally managed short-lived certificate and apply an
+explicit origin/admission policy before exposing it publicly.
+
+## Verify
 
 ```sh
 cd web
-bun install
-WT_CERT_FILE=cert.pem WT_KEY_FILE=key.pem WT_PORT=4433 bun run dev
+bun run check
 ```
 
-The browser client attempts WebTransport only from HTTPS or with `?wt=1`; if that fails it reconnects through `/net` WebSocket.
+Useful narrower checks are `bun run test` and `bun run typecheck`.
 
-## Current Scope
+## Architecture
 
-This is not a one-to-one Soldat engine translation yet. It is a web-native foundation: PMS loading, map rendering, approximate player physics, authoritative multiplayer snapshots, aiming, firing, respawn, and transport abstraction. The next hard pieces are the original animation state machine, weapon definitions, exact collision responses, bot/game-mode rules, and full asset tinting.
+- Bun owns rooms, validates inputs, and advances the authoritative world at
+  exact 60 Hz ticks.
+- The native `@fails-components/webtransport` HTTP/3 listener connects each
+  WebTransport session directly to that room; there is no WebSocket proxy in
+  the primary path.
+- Hello/welcome, maps, notices, gameplay events, and respawn use a
+  length-prefixed reliable bidirectional stream.
+- Current input and snapshots use QUIC datagrams because a newer state replaces
+  an older one. Snapshot datagrams use a compact versioned binary codec and
+  tick-tagged fragmentation above the negotiated/path-safe payload; incomplete
+  old ticks are abandoned instead of blocking reliable events.
+- The browser rebuilds local prediction from authoritative movement state and
+  replays only input sequence numbers the server has not acknowledged. Small
+  reconciliations preserve the exact last rendered pose and decay visually,
+  without feeding smoothing back into Soldat's fixed-step physics.
+- Predicted shots carry cumulative `fireId` and pellet identities through the
+  authoritative server and snapshot codec. The client merges by identity,
+  renders exactly one projectile, and decays trajectory error over 60 ms;
+  dropped input datagrams cannot create an unacknowledged duplicate shot.
+- Retained Gostek weapon anchors travel in snapshots, so held weapons, the
+  source `Skeleton.Pos[15]` bullet origin, and local fire prediction keep the
+  same pre-`DoAnimation` phase across reconciliation.
+
+## Parity status
+
+The source audit and exact references live in `PARITY_AUDIT.md`. Implemented
+parity includes fixed-tick Euler/control ordering, native jump/roll/jet timing,
+PMS sector retention, native camera aim offset, world-anchored map background,
+PNG scenery override resolution, and core 20-point POA Gostek composition.
+It also includes the stationary-slope anti-slide branch, collision-resolved
+between-tick player rendering, primary held-weapon pivots, and the standard
+native Fire-origin/creation-tick/render-lead path.
+
+This is not yet the complete Soldat engine. The audit deliberately calls out
+remaining work instead of hiding it behind plausible approximations: all
+collision/game-mode branches, vertex-exact textured terrain, the full 134-entry
+Gostek equipment/overlay table and corpse constraints, TSpark styles/weather,
+the complete weapon/bullet model, original menus/HUD behavior, and the native
+audio registry. Add golden traces or frames when porting each of those systems.
+
+See `THIRD_PARTY_NOTICES.md` for OpenSoldat's MIT notice, base-content
+attribution, and the unofficial-project disclaimer.

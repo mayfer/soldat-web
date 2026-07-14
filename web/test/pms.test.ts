@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdir } from "node:fs/promises";
 import { resolve } from "node:path";
-import { parsePmsMap } from "../src/shared/pms";
+import { parsePmsMap, sectorAt } from "../src/shared/pms";
 
 const mapsRoot = resolve(import.meta.dir, "../../soldat-base-master/shared/maps");
 
@@ -11,6 +11,16 @@ describe("PMS parser", () => {
     expect(map.version).toBeGreaterThan(0);
     expect(map.polygons.length).toBeGreaterThan(0);
     expect(map.spawnpoints.length).toBeGreaterThan(0);
+    expect(map.sectorsDivision).toBeGreaterThan(0);
+    expect(map.sectorsNum).toBeGreaterThan(0);
+    expect(map.sectors).toHaveLength((map.sectorsNum * 2 + 1) ** 2);
+    expect(sectorAt(map, 0, 0)).toBeDefined();
+    for (const sector of map.sectors) {
+      for (const polygon of sector.polygons) {
+        expect(polygon).toBeGreaterThanOrEqual(1);
+        expect(polygon).toBeLessThanOrEqual(map.polygons.length);
+      }
+    }
     expect(map.bounds.maxX).toBeGreaterThan(map.bounds.minX);
     expect(map.bounds.maxY).toBeGreaterThan(map.bounds.minY);
     expect(map.bytesRead).toBeGreaterThan(map.byteLength * 0.55);
