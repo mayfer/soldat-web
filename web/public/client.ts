@@ -67,6 +67,7 @@ import {
   projectileBitmapVisible,
   projectileRenderGeometry,
   projectileVelocityLed,
+  thrownKnifeRenderPosition,
 } from "../src/shared/projectileRender";
 import {
   applyProjectileVisualCorrection,
@@ -90,6 +91,7 @@ import {
   createEmptyInput,
   fireOriginForPlayer,
   jetFuelLimitForMap,
+  projectileMapCollisionAgeTicks,
   reloadProgressForPlayer,
   spawnProjectile,
   spawnThrownKnife,
@@ -741,8 +743,10 @@ function processThrowControlTick(): void {
     }
   }
   if (held && weapon?.name === "Combat Knife" && !throwConsumedForHold) {
-    knifeChargeTicks = Math.min(30, knifeChargeTicks + 1);
+    // Native Control observes frame 16 one tick after DoAnimation advances
+    // into it. Hold the completed 30-tick charge until that following tick.
     if (knifeChargeTicks >= 30) completeThrowCommand(knifeChargeTicks);
+    else knifeChargeTicks += 1;
   }
   if (!held && throwHeldLastTick && !throwConsumedForHold && weapon?.name === "Combat Knife") {
     completeThrowCommand(knifeChargeTicks);
@@ -2010,6 +2014,17 @@ function extrapolateLatestProjectile(
     0,
     6,
   );
+  if (projectile.bulletStyle === 13) {
+    const position = thrownKnifeRenderPosition(projectile, elapsedTicks);
+    const previous = thrownKnifeRenderPosition(projectile, elapsedTicks - 1);
+    return {
+      ...projectile,
+      x: position.x,
+      y: position.y,
+      previousX: previous.x,
+      previousY: previous.y,
+    };
+  }
   const tickX = projectile.x - projectile.previousX;
   const tickY = projectile.y - projectile.previousY;
   const x = projectile.x + tickX * elapsedTicks;
@@ -2042,10 +2057,16 @@ function reconcileAuthoritativeProjectiles(
     }
     if (effect.authoritativeId === undefined) {
       effect.authoritativeId = projectile.id;
-      effect.correction = projectileVisualCorrection(
-        localProjectileSnapshot(effect, now),
-        projectile,
-      );
+      const predictedAgeTicks =
+        (now - effect.bornAt) / (SOLDAT_TICK_SECONDS * 1000);
+      effect.correction =
+        effect.predictedCollisionAgeTicks !== undefined &&
+        predictedAgeTicks >= effect.predictedCollisionAgeTicks
+          ? { x: 0, y: 0, previousX: 0, previousY: 0 }
+          : projectileVisualCorrection(
+              localProjectileSnapshot(effect, now),
+              projectile,
+            );
       effect.correctionAt = now;
     } else {
       const elapsedSeconds = Math.max(0, now - effect.correctionAt) / 1000;
@@ -2079,10 +2100,15 @@ function renderLocalProjectileEffects(): RenderProjectile[] {
   for (let index = localProjectileEffects.length - 1; index >= 0; index -= 1) {
     const effect = localProjectileEffects[index];
     const age = (now - effect.bornAt) / 1000;
+    const ageTicks = age / SOLDAT_TICK_SECONDS;
     if (effect.authoritativeId !== undefined) {
       continue;
     }
-    if (age > effect.visualTtl) {
+    if (
+      age > effect.visualTtl ||
+      (effect.predictedCollisionAgeTicks !== undefined &&
+        ageTicks >= effect.predictedCollisionAgeTicks)
+    ) {
       localProjectileEffects.splice(index, 1);
       continue;
     }
@@ -2093,6 +2119,27 @@ function renderLocalProjectileEffects(): RenderProjectile[] {
 
 function localProjectileSnapshot(effect: LocalProjectileEffect, now: number): RenderProjectile {
   const age = (now - effect.bornAt) / 1000;
+  if (effect.bulletStyle === 13) {
+    const elapsedTicks = age / SOLDAT_TICK_SECONDS;
+    const position = thrownKnifeRenderPosition(effect, elapsedTicks);
+    const previous = thrownKnifeRenderPosition(effect, elapsedTicks - 1);
+    return {
+      id: effect.id,
+      ownerId: effect.ownerId,
+      fireId: effect.fireId,
+      pelletIndex: effect.pelletIndex,
+      x: position.x,
+      y: position.y,
+      previousX: previous.x,
+      previousY: previous.y,
+      radius: effect.radius,
+      weaponIndex: effect.weaponIndex,
+      weaponName: effect.weaponName,
+      bulletStyle: effect.bulletStyle,
+      color: effect.color,
+      ageTicks: 1 + elapsedTicks,
+    };
+  }
   const previousAge = Math.max(0, age - SOLDAT_TICK_SECONDS);
   return {
     id: effect.id,
@@ -2302,6 +2349,12 @@ function predictLocalThrow(sample: InputState): void {
     sample.throwChargeTicks,
   );
   if (stepProjectile(projectile, map, SOLDAT_TICK_SECONDS)) {
+    const visualTtl = 0.55;
+    const predictedCollisionAgeTicks = projectileMapCollisionAgeTicks(
+      projectile,
+      map,
+      Math.ceil(visualTtl / SOLDAT_TICK_SECONDS),
+    );
     const visualDeltaX = (localRenderedPosition?.x ?? localPredicted.x) - localPredicted.x;
     const visualDeltaY = (localRenderedPosition?.y ?? localPredicted.y) - localPredicted.y;
     projectile.x += visualDeltaX;
@@ -2311,7 +2364,8 @@ function predictLocalThrow(sample: InputState): void {
     localProjectileEffects.push({
       ...projectile,
       bornAt: performance.now(),
-      visualTtl: 0.55,
+      visualTtl,
+      predictedCollisionAgeTicks,
       correction: { x: 0, y: 0, previousX: 0, previousY: 0 },
       correctionAt: performance.now(),
     });
@@ -2487,6 +2541,10 @@ function simPlayerFromSnapshot(snapshot: SnapshotPlayer): SimPlayer {
     bodyAnimation: snapshot.bodyAnimation,
     bodyFrame: snapshot.bodyFrame,
     bodyFrameTick: snapshot.bodyFrameTick,
+    bodyAnimationSpeed:
+      snapshot.bodyAnimation === "throwWeapon" && weapon?.name === "Combat Knife"
+        ? 2
+        : undefined,
     retainedPoint15X: snapshot.retainedPoint15X,
     retainedPoint15Y: snapshot.retainedPoint15Y,
     retainedPoint16X: snapshot.retainedPoint16X,
@@ -3738,6 +3796,7 @@ type ShellEffect = {
 type LocalProjectileEffect = SimProjectile & {
   bornAt: number;
   visualTtl: number;
+  predictedCollisionAgeTicks?: number;
   authoritativeId?: number;
   correction: ProjectileVisualCorrection;
   correctionAt: number;

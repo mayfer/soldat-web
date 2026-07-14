@@ -7,9 +7,11 @@ import {
   damagePlayersFromProjectile,
   extrapolatePlayerEulerPosition,
   jetFuelLimitForMap,
+  projectileMapCollisionAgeTicks,
   respawnPlayer,
   SOLDAT_DEFAULT_HEALTH,
   soldatClosestPerpendicular,
+  stepProjectile,
   stepPlayer,
   type SimPlayer,
   type SimProjectile,
@@ -626,6 +628,224 @@ describe("player movement simulation", () => {
     respawnPlayer(player, airMap());
     expect(player.health).toBe(SOLDAT_DEFAULT_HEALTH);
     expect(player.respawnCounter).toBe(0);
+  });
+
+  test("makes thrown knives stick on teammates and arms owner collision after 20 ticks", () => {
+    const projectile: SimProjectile = {
+      id: 1,
+      ownerId: "owner",
+      fireId: 1,
+      pelletIndex: 0,
+      x: 18,
+      y: 11,
+      previousX: 16,
+      previousY: 11,
+      vx: 9 * 60,
+      vy: 0,
+      ttl: 400 / 60,
+      gravityScale: 486 / 1150,
+      radius: 1,
+      damage: 20,
+      explosionRadius: 0,
+      weaponIndex: 11,
+      weaponName: "Combat Knife",
+      bulletStyle: 13,
+      color: "#fff",
+    };
+    const teammate = testPlayer(17, 23);
+    teammate.id = "teammate";
+    teammate.radius = 0;
+
+    const protectedHit = damagePlayersFromProjectile(
+      projectile,
+      [teammate],
+      airMap(),
+      () => false,
+    );
+    expect(protectedHit).toMatchObject({
+      playerId: teammate.id,
+      damaged: false,
+      killed: false,
+    });
+    expect(teammate.health).toBe(SOLDAT_DEFAULT_HEALTH);
+
+    const owner = testPlayer(17, 23);
+    owner.id = projectile.ownerId;
+    owner.radius = 0;
+    expect(
+      damagePlayersFromProjectile(projectile, [owner], airMap(), () => false),
+    ).toBeUndefined();
+    const armed = damagePlayersFromProjectile(
+      { ...projectile, ttl: 399 / 60 },
+      [owner],
+      airMap(),
+      () => false,
+    );
+    expect(armed).toMatchObject({ playerId: owner.id, damaged: true });
+    expect(owner.health).toBe(SOLDAT_DEFAULT_HEALTH - projectile.damage);
+  });
+
+  test("matches native BulletParts drag, gravity, and lifetime for a thrown knife", () => {
+    const projectile: SimProjectile = {
+      id: 1,
+      ownerId: "knife-owner",
+      fireId: 1,
+      pelletIndex: 0,
+      x: 10,
+      y: 20,
+      previousX: 10,
+      previousY: 20,
+      vx: 9 * 60,
+      vy: 0,
+      ttl: 7,
+      gravityScale: 486 / 1150,
+      radius: 4,
+      damage: 193.5,
+      damagePerSpeedTick: 21.5,
+      knifeLaunchX: 10,
+      knifeLaunchY: 20,
+      knifeDamageDegradeCount: 0,
+      explosionRadius: 0,
+      weaponIndex: 11,
+      weaponName: "Combat Knife",
+      bulletStyle: 13,
+      color: "#fff",
+    };
+    let x = Math.fround(projectile.x);
+    let y = Math.fround(projectile.y);
+    let vx = Math.fround(9);
+    let vy = Math.fround(0);
+    const gravity = Math.fround(0.06 * 2.25);
+    const damping = Math.fround(0.99);
+
+    for (let tick = 0; tick < 60; tick += 1) {
+      const impactDamage = Math.hypot(vx, vy) * 21.5;
+      vy = Math.fround(vy + gravity);
+      x = Math.fround(x + vx);
+      y = Math.fround(y + vy);
+      vx = Math.fround(vx * damping);
+      vy = Math.fround(vy * damping);
+      expect(stepProjectile(projectile, airMap(), 1 / 60)).toBe(true);
+      expect(projectile.damage).toBeCloseTo(impactDamage, 6);
+    }
+
+    expect(projectile.x).toBe(x);
+    expect(projectile.y).toBe(y);
+    expect(projectile.vx).toBe(vx * 60);
+    expect(projectile.vy).toBe(vy * 60);
+    expect(projectile.x - 10).toBeCloseTo(407.55, 1);
+
+    for (let tick = 60; tick < 72; tick += 1) {
+      expect(stepProjectile(projectile, airMap(), 1 / 60)).toBe(true);
+    }
+    expect(projectile.damagePerSpeedTick).toBe(10.75);
+    expect(projectile.knifeDamageDegradeCount).toBe(1);
+    for (let tick = 72; tick < 120; tick += 1) {
+      expect(stepProjectile(projectile, airMap(), 1 / 60)).toBe(true);
+    }
+    expect(projectile.damagePerSpeedTick).toBe(5.375);
+    expect(projectile.knifeDamageDegradeCount).toBe(2);
+
+    // TBullet.Update reaches timeout zero before the 420th Euler pass.
+    for (let tick = 120; tick < 419; tick += 1) {
+      expect(stepProjectile(projectile, airMap(), 1 / 60)).toBe(true);
+    }
+    expect(stepProjectile(projectile, airMap(), 1 / 60)).toBe(false);
+    expect(projectile.x - 10).toBeCloseTo(886.65, 1);
+
+    const crossing: SimProjectile = {
+      ...projectile,
+      id: 2,
+      x: 0,
+      y: 0,
+      previousX: 0,
+      previousY: 0,
+      vx: 9 * 60,
+      vy: 0,
+      ttl: 7,
+      damage: 193.5,
+      damagePerSpeedTick: 21.5,
+      knifeLaunchX: 0,
+      knifeLaunchY: 0,
+      knifeDamageDegradeCount: 0,
+    };
+    const thinWall = polygon([
+      vertex(3, -2),
+      vertex(4, -2),
+      vertex(3.5, 2),
+    ]);
+    expect(
+      stepProjectile(crossing, { ...airMap(), polygons: [thinWall] }, 1 / 60),
+    ).toBe(false);
+    expect(crossing.x).toBeGreaterThanOrEqual(3);
+    expect(crossing.x).toBeLessThanOrEqual(4);
+    const behindWall = testPlayer(8, 12);
+    behindWall.radius = 0;
+    expect(damagePlayersFromProjectile(crossing, [behindWall], airMap())).toBeUndefined();
+
+    const onlyBullets = polygon([
+      vertex(3, -2), vertex(4, -2), vertex(3.5, 2),
+    ], 1);
+    const bulletOnlyCrossing: SimProjectile = {
+      ...crossing, x: 0, y: 0, previousX: 0, previousY: 0,
+      vx: 9 * 60, vy: 0, ttl: 7,
+    };
+    expect(
+      stepProjectile(
+        bulletOnlyCrossing,
+        { ...airMap(), polygons: [onlyBullets] },
+        1 / 60,
+      ),
+    ).toBe(false);
+
+    const onlyPlayer = polygon([
+      vertex(3, -2), vertex(4, -2), vertex(3.5, 2),
+    ], 2);
+    const playerOnlyCrossing: SimProjectile = {
+      ...bulletOnlyCrossing, x: 0, y: 0, previousX: 0, previousY: 0,
+      vx: 9 * 60, vy: 0, ttl: 7,
+    };
+    expect(
+      stepProjectile(
+        playerOnlyCrossing,
+        { ...airMap(), polygons: [onlyPlayer] },
+        1 / 60,
+      ),
+    ).toBe(true);
+    expect(playerOnlyCrossing.x).toBe(9);
+
+    const laterWall = polygon([
+      vertex(20, -3), vertex(21, -3), vertex(20.5, 4),
+    ]);
+    const locallyPredicted: SimProjectile = {
+      ...playerOnlyCrossing,
+      x: 0,
+      y: 0,
+      previousX: 0,
+      previousY: 0,
+      vx: 9 * 60,
+      vy: 0,
+      ttl: 7,
+    };
+    const collisionAge = projectileMapCollisionAgeTicks(
+      locallyPredicted,
+      { ...airMap(), polygons: [laterWall] },
+      33,
+    );
+    expect(collisionAge).toBeGreaterThan(2);
+    expect(collisionAge).toBeLessThan(3);
+  });
+
+  test.each([5, 6])("dies on native deadly polygon type %i", (polygonType) => {
+    const player = testPlayer(0, -2);
+
+    const respawned = stepPlayer(player, flatMap(polygonType), 1 / 60);
+
+    expect(respawned).toBe(false);
+    expect(player.health).toBe(0);
+    expect(player.deaths).toBe(1);
+    expect(player.respawnCounter).toBe(360);
+    expect(player.y).toBeGreaterThan(-10);
   });
 
   test("immediately respawns native sector-bound exits without a death", () => {

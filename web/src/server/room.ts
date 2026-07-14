@@ -98,6 +98,14 @@ export type GameRoomOptions = {
   permanent?: boolean;
 };
 
+type PendingThrowCommand = {
+  throwId: number;
+  chargeTicks: number;
+  weaponIndex: number;
+  aimX: number;
+  aimY: number;
+};
+
 export class GameRoom {
   readonly id: string;
   readonly config: RoomConfig;
@@ -116,6 +124,7 @@ export class GameRoom {
   private readonly lastInputTick = new Map<string, number>();
   private readonly lastFiredClientId = new Map<string, number>();
   private readonly lastThrowId = new Map<string, number>();
+  private readonly pendingThrowCommands = new Map<string, PendingThrowCommand>();
   private readonly pendingWeaponDrops = new Map<string, { ticks: number; weaponIndex: number }>();
   private tick = 0;
   private nextEventId = 1;
@@ -221,6 +230,7 @@ export class GameRoom {
     this.lastInputTick.delete(id);
     this.lastFiredClientId.delete(id);
     this.lastThrowId.delete(id);
+    this.pendingThrowCommands.delete(id);
     this.pendingWeaponDrops.delete(id);
     this.restoreConfiguredBots();
   }
@@ -264,6 +274,7 @@ export class GameRoom {
     this.lastInputTick.delete(id);
     this.lastFiredClientId.delete(id);
     this.lastThrowId.delete(id);
+    this.pendingThrowCommands.delete(id);
     this.pendingWeaponDrops.delete(id);
   }
 
@@ -386,11 +397,32 @@ export class GameRoom {
         }
         const previousInput = player.input;
         const previousWeapon = player.weaponIndex;
+        const lastThrowId = this.lastThrowId.get(id) ?? 0;
+        if (
+          message.input.throwId > lastThrowId &&
+          !this.pendingThrowCommands.has(id)
+        ) {
+          // Keep the weapon and event aim that existed when this cumulative
+          // command was first observed. If its release datagram was dropped,
+          // a newer sample may already advertise Punch after local prediction.
+          this.pendingThrowCommands.set(id, {
+            throwId: message.input.throwId,
+            chargeTicks: message.input.throwChargeTicks,
+            weaponIndex: player.weaponIndex,
+            aimX: message.input.aimX,
+            aimY: message.input.aimY,
+          });
+        }
+        const pendingThrow = this.pendingThrowCommands.get(id);
         const requestedOwned = message.input.weaponIndex === player.primaryWeaponIndex ||
           message.input.weaponIndex === player.secondaryWeaponIndex;
-        const requestedWeapon = requestedOwned && !this.pendingWeaponDrops.has(id)
-          ? message.input.weaponIndex
-          : player.weaponIndex;
+        const retainThrowWeapon = pendingThrow?.weaponIndex === player.weaponIndex;
+        const requestedWeapon =
+          requestedOwned &&
+          !this.pendingWeaponDrops.has(id) &&
+          !retainThrowWeapon
+            ? message.input.weaponIndex
+            : player.weaponIndex;
         const switched = switchWeapon(player, requestedWeapon, this.weapons);
         player.input = { ...message.input, weaponIndex: requestedWeapon };
         this.lastInputTick.set(id, this.tick);
@@ -410,11 +442,7 @@ export class GameRoom {
           player.bodyAnimation = "throwWeapon";
           player.bodyFrame = 1;
           player.bodyFrameTick = 0;
-        }
-        const lastThrowId = this.lastThrowId.get(id) ?? 0;
-        if (player.input.throwId > lastThrowId) {
-          this.lastThrowId.set(id, player.input.throwId);
-          this.beginWeaponThrow(player, player.input.throwId, player.input.throwChargeTicks);
+          player.bodyAnimationSpeed = 2;
         }
         break;
       }
@@ -435,6 +463,8 @@ export class GameRoom {
         }
         this.dropObjectiveForPlayer(id);
         this.dropHeldWeapon(player);
+        this.lastThrowId.set(id, player.input.throwId);
+        this.pendingThrowCommands.delete(id);
         player.team = message.team;
         player.color = colorForTeam(message.team, player.color);
         respawnPlayer(player, this.map, message.team);
@@ -450,8 +480,10 @@ export class GameRoom {
     this.mapName = mapName;
     this.projectiles.clear();
     this.weaponPickups.clear();
+    this.pendingThrowCommands.clear();
     this.pendingWeaponDrops.clear();
     for (const player of this.players.values()) {
+      this.lastThrowId.set(player.id, player.input.throwId);
       respawnPlayer(player, this.map);
       this.resetPlayerWeapons(player);
       initializePlayerGostekSkeleton(player, this.gostekAnimations);
@@ -501,7 +533,13 @@ export class GameRoom {
     player.ammoByWeapon[punch] = weaponByIndex(this.weapons, punch).ammo;
   }
 
-  private beginWeaponThrow(player: SimPlayer, throwId: number, chargeTicks: number): void {
+  private beginWeaponThrow(
+    player: SimPlayer,
+    throwId: number,
+    chargeTicks: number,
+    aimX = player.input.aimX,
+    aimY = player.input.aimY,
+  ): void {
     if (player.health <= 0 || this.pendingWeaponDrops.has(player.id)) return;
     const weapon = weaponByIndex(this.weapons, player.weaponIndex);
     if (weapon.name === "Punch" || weapon.name === "Rambo Bow" || weapon.name === "Flamed Arrows") return;
@@ -510,7 +548,13 @@ export class GameRoom {
     player.bodyFrameTick = 0;
     player.bodyAnimationSpeed = weapon.name === "Combat Knife" ? 2 : 1;
     if (weapon.name === "Combat Knife") {
-      const projectile = spawnThrownKnife(this.nextProjectileId++, player, weapon, throwId, chargeTicks);
+      const projectile = spawnThrownKnife(
+        this.nextProjectileId++,
+        { ...player, input: { ...player.input, aimX, aimY } },
+        weapon,
+        throwId,
+        chargeTicks,
+      );
       this.projectiles.set(projectile.id, projectile);
       this.replaceCurrentWeapon(player, this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX));
       player.bodyAnimation = "stand";
@@ -833,9 +877,11 @@ export class GameRoom {
     else {
       this.projectiles.clear();
       this.weaponPickups.clear();
+      this.pendingThrowCommands.clear();
       this.pendingWeaponDrops.clear();
       this.resetObjectives();
       for (const player of this.players.values()) {
+        this.lastThrowId.set(player.id, player.input.throwId);
         respawnPlayer(player, this.map);
         this.resetPlayerWeapons(player);
         initializePlayerGostekSkeleton(player, this.gostekAnimations);
@@ -861,7 +907,7 @@ export class GameRoom {
     for (const [id, brain] of this.bots) {
       const player = this.players.get(id);
       if (!player) continue;
-      const previousThrowId = player.input.throwId;
+      const previousInput = player.input;
       player.input = controlBot(player, brain, {
         mode: this.mode,
         map: this.map,
@@ -871,9 +917,25 @@ export class GameRoom {
         pickups: this.weaponPickups.values(),
       });
       this.lastInputTick.set(id, this.tick);
-      if (player.input.throwId > previousThrowId) {
-        this.lastThrowId.set(id, player.input.throwId);
-        this.beginWeaponThrow(player, player.input.throwId, player.input.throwChargeTicks);
+      if (
+        player.input.throwWeapon &&
+        !previousInput.throwWeapon &&
+        weaponByIndex(this.weapons, player.weaponIndex).name === "Combat Knife"
+      ) {
+        player.bodyAnimation = "throwWeapon";
+        player.bodyFrame = 1;
+        player.bodyFrameTick = 0;
+        player.bodyAnimationSpeed = 2;
+      }
+      const lastThrowId = this.lastThrowId.get(id) ?? 0;
+      if (player.input.throwId > lastThrowId && !this.pendingThrowCommands.has(id)) {
+        this.pendingThrowCommands.set(id, {
+          throwId: player.input.throwId,
+          chargeTicks: player.input.throwChargeTicks,
+          weaponIndex: player.weaponIndex,
+          aimX: player.input.aimX,
+          aimY: player.input.aimY,
+        });
       }
     }
     for (const player of this.players.values()) {
@@ -881,6 +943,8 @@ export class GameRoom {
         // Cancel any shot identities that arrived too late to be legal before
         // death; they must not leak into the next life.
         this.lastFiredClientId.set(player.id, player.input.fireId);
+        this.lastThrowId.set(player.id, player.input.throwId);
+        this.pendingThrowCommands.delete(player.id);
         if (advanceRespawnCounter(player, this.map)) {
           this.resetPlayerWeapons(player);
           initializePlayerGostekSkeleton(player, this.gostekAnimations);
@@ -898,15 +962,14 @@ export class GameRoom {
       const controlsEnabled =
         this.tick - (this.lastInputTick.get(player.id) ?? this.tick) <
         CLIENT_STOP_MOVE_TICKS;
-      const equippedWeapon = weaponByIndex(this.weapons, player.weaponIndex);
-      if (
-        stepPlayer(player, this.map, dt, {
-          controlsEnabled,
-          gostekAnimations: this.gostekAnimations,
-          usesPunchAnimation:
-            equippedWeapon.name === "Combat Knife" || equippedWeapon.name === "Punch",
-        })
-      ) {
+      const stepWeapon = weaponByIndex(this.weapons, player.weaponIndex);
+      const respawned = stepPlayer(player, this.map, dt, {
+        controlsEnabled,
+        gostekAnimations: this.gostekAnimations,
+        usesPunchAnimation:
+          stepWeapon.name === "Combat Knife" || stepWeapon.name === "Punch",
+      });
+      if (respawned) {
         this.broadcastEvent({
           kind: "spawn",
           x: player.x,
@@ -915,6 +978,42 @@ export class GameRoom {
           sound: "spawn.wav",
         });
       }
+      if (player.health <= 0) {
+        // Native deadly/bloody-deadly map polygons are self-kills: they enter
+        // the ordinary death countdown, drop carried state, and award nobody.
+        this.lastFiredClientId.set(player.id, player.input.fireId);
+        this.lastThrowId.set(player.id, player.input.throwId);
+        this.pendingThrowCommands.delete(player.id);
+        this.dropHeldWeapon(player);
+        this.dropObjectiveForPlayer(player.id);
+        this.broadcastEvent({
+          kind: "death",
+          x: player.x,
+          y: player.y,
+          playerId: player.id,
+          targetId: player.id,
+          impactVX: player.vx,
+          impactVY: player.vy,
+          sound: "death.wav",
+        });
+        player.wasFiring = false;
+        continue;
+      }
+      const pendingThrow = this.pendingThrowCommands.get(player.id);
+      if (pendingThrow) {
+        this.pendingThrowCommands.delete(player.id);
+        this.lastThrowId.set(player.id, pendingThrow.throwId);
+        if (player.weaponIndex === pendingThrow.weaponIndex) {
+          this.beginWeaponThrow(
+            player,
+            pendingThrow.throwId,
+            pendingThrow.chargeTicks,
+            pendingThrow.aimX,
+            pendingThrow.aimY,
+          );
+        }
+      }
+      const equippedWeapon = weaponByIndex(this.weapons, player.weaponIndex);
       const requestedFireId = player.input.fireId;
       const lastFiredClientId = this.lastFiredClientId.get(player.id) ?? 0;
       const authoritativeFireId = nextAuthoritativeFireId(
@@ -1003,16 +1102,19 @@ export class GameRoom {
       );
       if (!alive || hit) {
         if (projectile.bulletStyle === 13 && (hit || projectile.ttl > 0)) {
+          const pickupVelocity = owner
+            ? thrownWeaponPickupVelocity(owner)
+            : { x: 0, y: 0 };
           this.createWeaponPickup(
             this.weaponIndex("Combat Knife", projectile.weaponIndex),
-            projectile.x,
-            projectile.y,
-            projectile.vx / 60,
-            projectile.vy / 60,
+            projectile.previousX,
+            projectile.previousY,
+            pickupVelocity.x,
+            pickupVelocity.y,
             1,
           );
         }
-        if (hit) {
+        if (hit?.damaged) {
           const victim = this.players.get(hit.playerId);
           if (hit.killed && victim) {
             this.dropHeldWeapon(victim, projectile.vx / 12, projectile.vy / 12);

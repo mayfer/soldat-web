@@ -46,4 +46,35 @@ describe("source bot controller", () => {
     });
     expect(input).toMatchObject({ right: true, up: true, left: false, aimX: 5, aimY: 0 });
   });
+
+  test("auto-releases a fully charged knife on the control tick after frame 16", async () => {
+    const weapons = parseWeaponsIni(await Bun.file("../soldat-base-master/shared/weapons.ini").text());
+    const knife = weapons.find((weapon) => weapon.name === "Combat Knife")!;
+    const profile = parseBotProfile(`[BOT]\nName=Knife Bot\nAccuracy=0\nCamping=0`);
+    const bot = createPlayer("knife-bot", profile.name, "#fff", emptyMap, knife.index);
+    const enemy = createPlayer("enemy", "Enemy", "#fff", emptyMap, knife.index);
+    bot.x = 0; bot.y = 0; bot.team = 1;
+    enemy.x = 100; enemy.y = 0; enemy.team = 2;
+    const brain = createBotBrain(profile, 3);
+    const context = {
+      mode: "deathmatch" as const,
+      map: emptyMap,
+      weapons,
+      players: [bot, enemy],
+      objectives: [],
+      pickups: [],
+    };
+
+    for (let tick = 1; tick <= 30; tick += 1) {
+      bot.input = controlBot(bot, brain, context);
+      expect(bot.input.throwWeapon).toBe(true);
+      expect(bot.input.throwId).toBe(0);
+    }
+    bot.input = controlBot(bot, brain, context);
+    expect(bot.input).toMatchObject({
+      throwWeapon: false,
+      throwId: 1,
+      throwChargeTicks: 30,
+    });
+  });
 });

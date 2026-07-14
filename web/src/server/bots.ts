@@ -132,7 +132,6 @@ export function controlBot(player: SimPlayer, brain: BotBrain, context: BotConte
 
   const weapon = weaponByIndex(context.weapons, player.weaponIndex);
   if (weapon.name === "Combat Knife" && target && closest <= DIST_ROCK_THROW) {
-    brain.knifeChargeTicks = Math.min(30, brain.knifeChargeTicks + 1);
     input.throwWeapon = true;
     if (brain.knifeChargeTicks >= 30) {
       input.throwId += 1;
@@ -140,7 +139,7 @@ export function controlBot(player: SimPlayer, brain: BotBrain, context: BotConte
       input.throwWeapon = false;
       brain.knifeChargeTicks = 0;
       input.fire = false;
-    }
+    } else brain.knifeChargeTicks += 1;
   } else {
     brain.knifeChargeTicks = 0;
   }

@@ -146,6 +146,11 @@ export type SimProjectile = {
   gravityScale: number;
   radius: number;
   damage: number;
+  /** Internal THROWNKNIFE HitMultiply * 0.01 for impact-speed damage. */
+  damagePerSpeedTick?: number;
+  knifeLaunchX?: number;
+  knifeLaunchY?: number;
+  knifeDamageDegradeCount?: number;
   explosionRadius: number;
   weaponIndex: number;
   weaponName: string;
@@ -167,9 +172,16 @@ export type SimWeaponPickup = {
 };
 
 export const THROWN_KNIFE_IDENTITY_BIT = 0x8000_0000;
+/**
+ * Deliberate stock-game feel tune: native 1.8 config uses 0 here. Partial
+ * inheritance keeps a moving throw connected to its owner without giving the
+ * knife the full momentum transfer of a grenade (1.0) or firearm (0.5).
+ */
+export const STOCK_THROWN_KNIFE_INHERITED_VELOCITY = 0.25;
 
 export type ProjectileHit = {
   playerId: string;
+  damaged: boolean;
   killed: boolean;
   x: number;
   y: number;
@@ -189,6 +201,9 @@ const SOLDAT_VELOCITY_SCALE = 60;
 // binary32 assignment boundaries.
 const SOLDAT_GRAVITY_TICK = Math.fround(0.06);
 const SOLDAT_EULER_DAMPING = Math.fround(0.99);
+const SOLDAT_BULLET_EULER_DAMPING = Math.fround(0.99);
+const SOLDAT_BULLET_TIMEOUT_TICKS = 7 * 60;
+const STOCK_THROWN_KNIFE_MAX_INHERITED_SPEED_TICK = 1.5;
 const SOLDAT_MAX_TICK_VELOCITY = 11;
 const SOLDAT_RUN_SPEED = 0.118;
 const SOLDAT_RUN_SPEED_UP = SOLDAT_RUN_SPEED / 6;
@@ -212,9 +227,14 @@ const SOLDAT_RESPAWN_TICKS = 360;
 const GRENADE_SURFACE_COEF = 0.88;
 const POLY_TYPE_NORMAL = 0;
 const POLY_TYPE_ONLY_BULLETS = 1;
+const POLY_TYPE_ONLY_PLAYER = 2;
 const POLY_TYPE_DOESNT = 3;
 const POLY_TYPE_ICE = 4;
+const POLY_TYPE_DEADLY = 5;
+const POLY_TYPE_BLOODY_DEADLY = 6;
 const POLY_TYPE_BOUNCY = 18;
+const POLY_TYPE_ONLY_FLAGGERS = 21;
+const POLY_TYPE_NOT_FLAGGERS = 22;
 const POLY_TYPE_BACKGROUND = 24;
 const POLY_TYPE_BACKGROUND_TRANSITION = 25;
 
@@ -1274,6 +1294,17 @@ export function collidesWithPlayer(polygonType: number): boolean {
   );
 }
 
+function collidesWithProjectile(polygonType: number): boolean {
+  return (
+    polygonType !== POLY_TYPE_ONLY_PLAYER &&
+    polygonType !== POLY_TYPE_DOESNT &&
+    polygonType !== POLY_TYPE_ONLY_FLAGGERS &&
+    polygonType !== POLY_TYPE_NOT_FLAGGERS &&
+    polygonType !== POLY_TYPE_BACKGROUND &&
+    polygonType !== POLY_TYPE_BACKGROUND_TRANSITION
+  );
+}
+
 export function stepProjectile(
   projectile: SimProjectile,
   map: PmsMap,
@@ -1282,16 +1313,100 @@ export function stepProjectile(
   projectile.ttl -= dt;
   projectile.previousX = projectile.x;
   projectile.previousY = projectile.y;
-  projectile.vy += GRAVITY * projectile.gravityScale * dt;
-  projectile.x += projectile.vx * dt;
-  projectile.y += projectile.vy * dt;
+  if (projectile.bulletStyle === 13 && projectile.damagePerSpeedTick !== undefined) {
+    // CheckSpriteCollision runs before BulletParts Euler. Knife damage uses
+    // the velocity entering this tick, rather than its launch velocity.
+    const vxTick = Math.fround(projectile.vx / SOLDAT_VELOCITY_SCALE);
+    const vyTick = Math.fround(projectile.vy / SOLDAT_VELOCITY_SCALE);
+    projectile.damage =
+      Math.hypot(vxTick, vyTick) * projectile.damagePerSpeedTick;
+  }
+  // Native TBullet.Update kills a timed-out bullet before BulletParts runs its
+  // Euler pass. A 420-tick thrown knife therefore receives 419 movement steps.
+  if (
+    projectile.bulletStyle === 13 &&
+    projectile.ttl <= SOLDAT_TICK_SECONDS * 1e-9
+  ) {
+    return false;
+  }
+  if (
+    projectile.bulletStyle === 13 &&
+    projectile.damagePerSpeedTick !== undefined &&
+    projectile.knifeLaunchX !== undefined &&
+    projectile.knifeLaunchY !== undefined &&
+    Math.round(projectile.ttl * SOLDAT_VELOCITY_SCALE) % 6 === 0
+  ) {
+    // THROWNKNIFE is weapon 53, so the Guns[KNIFE] distance-degrade exemption
+    // does not apply. Native changes HitMultiply after collision checks, making
+    // the reduced value effective on the following tick.
+    const degradation = projectile.knifeDamageDegradeCount ?? 0;
+    const distance = Math.hypot(
+      projectile.x - projectile.knifeLaunchX,
+      projectile.y - projectile.knifeLaunchY,
+    );
+    const threshold = degradation === 0 ? 500 : degradation === 1 ? 900 : Infinity;
+    if (distance > threshold) {
+      projectile.damagePerSpeedTick *= 0.5;
+      projectile.knifeDamageDegradeCount = degradation + 1;
+    }
+  }
+  if (
+    projectile.bulletStyle === 13 &&
+    Math.abs(dt - SOLDAT_TICK_SECONDS) < SOLDAT_TICK_SECONDS * 1e-9
+  ) {
+    // Parts.pas Euler order for BulletParts: add gravity, move with the
+    // undamped velocity, then retain 99% velocity for the next 60 Hz tick.
+    // The old port omitted that last operation, allowing a full-charge knife
+    // to travel almost four times its native maximum horizontal distance.
+    let vxTick = Math.fround(projectile.vx / SOLDAT_VELOCITY_SCALE);
+    let vyTick = Math.fround(projectile.vy / SOLDAT_VELOCITY_SCALE);
+    const gravityTick = Math.fround(
+      (GRAVITY * projectile.gravityScale) /
+        (SOLDAT_VELOCITY_SCALE * SOLDAT_VELOCITY_SCALE),
+    );
+    vyTick = Math.fround(vyTick + gravityTick);
+    projectile.x = Math.fround(projectile.x + vxTick);
+    projectile.y = Math.fround(projectile.y + vyTick);
+    vxTick = Math.fround(vxTick * SOLDAT_BULLET_EULER_DAMPING);
+    vyTick = Math.fround(vyTick * SOLDAT_BULLET_EULER_DAMPING);
+    projectile.vx = vxTick * SOLDAT_VELOCITY_SCALE;
+    projectile.vy = vyTick * SOLDAT_VELOCITY_SCALE;
+  } else {
+    projectile.vy += GRAVITY * projectile.gravityScale * dt;
+    projectile.x += projectile.vx * dt;
+    projectile.y += projectile.vy * dt;
+  }
 
   if (projectile.ttl <= 0) {
     return false;
   }
 
+  if (projectile.bulletStyle === 13) {
+    const start = { x: projectile.previousX, y: projectile.previousY };
+    const end = { x: projectile.x, y: projectile.y };
+    let firstHit = Number.POSITIVE_INFINITY;
+    for (const polygon of map.polygons) {
+      if (
+        !collidesWithProjectile(polygon.type) ||
+        !segmentNearBounds(start, end, polygon, 4)
+      ) {
+        continue;
+      }
+      const hit = segmentTriangleIntersectionFraction(start, end, polygon);
+      if (hit !== undefined) firstHit = Math.min(firstHit, hit);
+    }
+    if (firstHit <= 1) {
+      // Stop the damage segment at the first wall. Native performs map checks
+      // before sprite checks, so a target behind this point cannot be hit.
+      projectile.x = start.x + (end.x - start.x) * firstHit;
+      projectile.y = start.y + (end.y - start.y) * firstHit;
+      return false;
+    }
+    return true;
+  }
+
   for (const polygon of map.polygons) {
-    if (!collidesWithPlayer(polygon.type)) {
+    if (!collidesWithProjectile(polygon.type)) {
       continue;
     }
     if (!pointNearBounds(projectile.x, projectile.y, polygon, 4)) {
@@ -1307,6 +1422,36 @@ export function stepProjectile(
   }
 
   return true;
+}
+
+/** Predicts when an unacknowledged local projectile first reaches terrain. */
+export function projectileMapCollisionAgeTicks(
+  projectile: SimProjectile,
+  map: PmsMap,
+  maximumTicks: number,
+): number | undefined {
+  const simulated = { ...projectile };
+  const collisionFreeMap = { ...map, polygons: [] };
+  for (let tick = 0; tick < maximumTicks; tick += 1) {
+    const startX = simulated.x;
+    const startY = simulated.y;
+    const collisionFree = { ...simulated };
+    const survivesWithoutTerrain = stepProjectile(
+      collisionFree,
+      collisionFreeMap,
+      SOLDAT_TICK_SECONDS,
+    );
+    if (!stepProjectile(simulated, map, SOLDAT_TICK_SECONDS)) {
+      if (!survivesWithoutTerrain) return undefined;
+      const fullDistance = Math.hypot(
+        collisionFree.x - startX,
+        collisionFree.y - startY,
+      );
+      const hitDistance = Math.hypot(simulated.x - startX, simulated.y - startY);
+      return tick + clamp(hitDistance / Math.max(1e-9, fullDistance), 0, 1);
+    }
+  }
+  return undefined;
 }
 
 function bouncesFromMap(projectile: SimProjectile): boolean {
@@ -1460,16 +1605,15 @@ export function spawnThrownKnife(
   const frame = clamp(1 + Math.floor(clamp(chargeTicks, 0, 30) / 2), 1, 16);
   const charge = clamp(frame, 8, 16) / 16;
   const speedTick = soldatSingle(knife.speed * 1.5 * charge);
-  // Control.pas scales SpriteParts.Velocity by the hidden THROWNKNIFE's
-  // InheritedVelocity, then adds it to the charged cursor-direction velocity.
-  // The stock normal and realistic knife configs both set this coefficient to
-  // zero, but retain the operation for weapon-mod parity.
-  const sourceVelocityX = owner.fireVelocityX ?? owner.vx;
-  const sourceVelocityY = owner.fireVelocityY ?? owner.vy;
-  const inheritedVX = soldatSingle(webVelocityToSoldat(sourceVelocityX) * knife.inheritedVelocity);
-  const inheritedVY = soldatSingle(webVelocityToSoldat(sourceVelocityY) * knife.inheritedVelocity);
+  const inherited = thrownKnifeInheritedVelocityTick(owner, knife);
+  const inheritedVX = inherited.x;
+  const inheritedVY = inherited.y;
   const vx = soldatVelocityToWeb(soldatSingle(direction.x * speedTick + inheritedVX));
   const vy = soldatVelocityToWeb(soldatSingle(direction.y * speedTick + inheritedVY));
+  const initialImpactSpeedTick = Math.hypot(
+    webVelocityToSoldat(vx),
+    webVelocityToSoldat(vy),
+  );
   return {
     id,
     ownerId: owner.id,
@@ -1484,13 +1628,43 @@ export function spawnThrownKnife(
     ttl: 7,
     gravityScale: SOLDAT_BULLET_GRAVITY_ACCELERATION / SIM_GRAVITY,
     radius: 4,
-    damage: speedTick * knife.damage * 0.01,
+    damage: initialImpactSpeedTick * knife.damage * 0.01,
+    damagePerSpeedTick: knife.damage * 0.01,
+    knifeLaunchX: point16.x,
+    knifeLaunchY: point16.y,
+    knifeDamageDegradeCount: 0,
     explosionRadius: 0,
     weaponIndex: knife.index,
     weaponName: knife.name,
     bulletStyle: 13,
     color: "#f8f8f8",
   };
+}
+
+function thrownKnifeInheritedVelocityTick(
+  owner: SimPlayer,
+  knife: WeaponDefinition,
+): Vec2 {
+  const sourceVelocityX = owner.fireVelocityX ?? owner.vx;
+  const sourceVelocityY = owner.fireVelocityY ?? owner.vy;
+  // Control.pas uses the hidden THROWNKNIFE's InheritedVelocity, copied from
+  // Combat Knife. Preserve explicit nonzero mod values. Stock config is zero,
+  // where this port intentionally applies the restrained feel tune above.
+  const stockTune = knife.inheritedVelocity === 0;
+  const factor = stockTune
+    ? STOCK_THROWN_KNIFE_INHERITED_VELOCITY
+    : knife.inheritedVelocity;
+  let x = soldatSingle(webVelocityToSoldat(sourceVelocityX) * factor);
+  let y = soldatSingle(webVelocityToSoldat(sourceVelocityY) * factor);
+  if (stockTune) {
+    const speed = Math.hypot(x, y);
+    if (speed > STOCK_THROWN_KNIFE_MAX_INHERITED_SPEED_TICK) {
+      const scale = STOCK_THROWN_KNIFE_MAX_INHERITED_SPEED_TICK / speed;
+      x = soldatSingle(x * scale);
+      y = soldatSingle(y * scale);
+    }
+  }
+  return { x, y };
 }
 
 /**
@@ -1510,10 +1684,12 @@ export function thrownWeaponPickupVelocity(owner: SimPlayer): Vec2 {
   });
   const playerVX = webVelocityToSoldat(owner.vx);
   const playerVY = webVelocityToSoldat(owner.vy);
-  const firstVX = soldatSingle(playerVX + soldatSingle(direction.x * 0.01));
-  const firstVY = soldatSingle(playerVY + soldatSingle(direction.y * 0.01));
-  const secondVX = soldatSingle(playerVX + soldatSingle(direction.x * 3));
-  const secondVY = soldatSingle(playerVY + soldatSingle(direction.y * 3));
+  const firstOffset = owner.health > 0 ? 0.01 : 0.02;
+  const secondOffset = owner.health > 0 ? 3 : 0.64;
+  const firstVX = soldatSingle(playerVX + soldatSingle(direction.x * firstOffset));
+  const firstVY = soldatSingle(playerVY + soldatSingle(direction.y * firstOffset));
+  const secondVX = soldatSingle(playerVX + soldatSingle(direction.x * secondOffset));
+  const secondVY = soldatSingle(playerVY + soldatSingle(direction.y * secondOffset));
   return {
     x: soldatVelocityToWeb(soldatSingle((firstVX + secondVX) / 2)),
     y: soldatVelocityToWeb(soldatSingle((firstVY + secondVY) / 2)),
@@ -1590,10 +1766,19 @@ export function damagePlayersFromProjectile(
   _map: PmsMap,
   canDamage: (player: SimPlayer) => boolean = () => true,
 ): ProjectileHit | undefined {
+  const thrownKnife = projectile.bulletStyle === 13;
   for (const player of players) {
-    if (player.id === projectile.ownerId || player.health <= 0 || !canDamage(player)) {
-      continue;
-    }
+    if (player.health <= 0) continue;
+    const ownerHit = player.id === projectile.ownerId;
+    const ownerVulnerable =
+      thrownKnife &&
+      Math.round(projectile.ttl * SOLDAT_VELOCITY_SCALE) <
+        SOLDAT_BULLET_TIMEOUT_TICKS - 20;
+    if (ownerHit && !ownerVulnerable) continue;
+    const damageAllowed = canDamage(player) || (thrownKnife && ownerHit);
+    // Native THROWNKNIFE still collides with a teammate when HealthHit will
+    // suppress friendly damage; ordinary projectiles retain pass-through.
+    if (!damageAllowed && !thrownKnife) continue;
     const distance = distancePointToSegment(
       playerHitCenter(player),
       { x: projectile.previousX, y: projectile.previousY },
@@ -1604,6 +1789,16 @@ export function damagePlayersFromProjectile(
       continue;
     }
 
+    if (!damageAllowed) {
+      return {
+        playerId: player.id,
+        damaged: false,
+        killed: false,
+        x: player.x,
+        y: player.y + PLAYER_HIT_CENTER_Y,
+      };
+    }
+
     const falloff = projectile.explosionRadius
       ? 1 - Math.min(0.72, distance / Math.max(1, projectile.explosionRadius))
       : 1;
@@ -1612,6 +1807,7 @@ export function damagePlayersFromProjectile(
       beginPlayerDeath(player);
       const hit: ProjectileHit = {
         playerId: player.id,
+        damaged: true,
         killed: true,
         x: player.x,
         y: player.y + PLAYER_HIT_CENTER_Y,
@@ -1620,6 +1816,7 @@ export function damagePlayersFromProjectile(
     }
     return {
       playerId: player.id,
+      damaged: true,
       killed: false,
       x: player.x,
       y: player.y + PLAYER_HIT_CENTER_Y,
@@ -1901,6 +2098,7 @@ function soldatCheckMapCollision(
       continue;
     }
 
+    applySoldatSpecialPolygonEffect(player, polygon.type);
     const data = soldatPolygonData(polygon);
     const closest = soldatClosestPerpendicularWithData(polygon, data, testPosition);
     const step = closest.normal;
@@ -2024,7 +2222,7 @@ function soldatCheckRadiusMapCollision(
   state: SoldatCollisionState,
   x: number,
   y: number,
-  _hasCollided: boolean,
+  hasCollided: boolean,
 ): SoldatCollisionHit | undefined {
   let samplePosition = soldatVector(x, y - 3);
   let detailAccuracy = Math.trunc(vectorLength(state.velocity));
@@ -2050,6 +2248,9 @@ function soldatCheckRadiusMapCollision(
           continue;
         }
 
+        if (!hasCollided) {
+          applySoldatSpecialPolygonEffect(player, polygon.type);
+        }
         const closest = soldatClosestPerpendicularWithData(polygon, data, samplePosition);
         const [edgeStart, edgeEnd] = soldatPolygonEdge(polygon, closest.edge);
         const distance = soldatPointLineDistance(edgeStart, edgeEnd, edgeTestPosition);
@@ -2077,7 +2278,7 @@ function soldatCheckMapVerticesCollision(
   x: number,
   y: number,
   radius: number,
-  _hasCollided: boolean,
+  hasCollided: boolean,
 ): SoldatCollisionHit | undefined {
   const position = soldatVector(x, y);
   for (const polygon of soldatSectorPolygons(map, position, true)) {
@@ -2090,6 +2291,9 @@ function soldatCheckMapVerticesCollision(
       );
       if (distance >= radius) {
         continue;
+      }
+      if (!hasCollided) {
+        applySoldatSpecialPolygonEffect(player, polygon.type);
       }
       const direction = soldatNormalize(
         soldatVector(position.x - vertex.x, position.y - vertex.y),
@@ -2104,6 +2308,16 @@ function soldatCheckMapVerticesCollision(
     }
   }
   return undefined;
+}
+
+/** Sprites.pas HandleSpecialPolyTypes for the two instant-death surfaces. */
+function applySoldatSpecialPolygonEffect(player: SimPlayer, polygonType: number): void {
+  if (
+    player.health > 0 &&
+    (polygonType === POLY_TYPE_DEADLY || polygonType === POLY_TYPE_BLOODY_DEADLY)
+  ) {
+    beginPlayerDeath(player);
+  }
 }
 
 function soldatRayPointCollision(map: PmsMap, position: Vec2): boolean {
@@ -2431,6 +2645,63 @@ function pointNearBounds(x: number, y: number, polygon: PmsPolygon, padding: num
     y >= polygon.bounds.minY - padding &&
     y <= polygon.bounds.maxY + padding
   );
+}
+
+function segmentNearBounds(
+  start: Vec2,
+  end: Vec2,
+  polygon: PmsPolygon,
+  padding: number,
+): boolean {
+  return (
+    Math.max(start.x, end.x) >= polygon.bounds.minX - padding &&
+    Math.min(start.x, end.x) <= polygon.bounds.maxX + padding &&
+    Math.max(start.y, end.y) >= polygon.bounds.minY - padding &&
+    Math.min(start.y, end.y) <= polygon.bounds.maxY + padding
+  );
+}
+
+function segmentTriangleIntersectionFraction(
+  start: Vec2,
+  end: Vec2,
+  polygon: PmsPolygon,
+): number | undefined {
+  if (pointInTriangle(start, polygon)) return 0;
+  let firstHit = Number.POSITIVE_INFINITY;
+  for (let edge = 0; edge < 3; edge += 1) {
+    const hit = segmentIntersectionFraction(
+      start,
+      end,
+      polygon.vertices[edge],
+      polygon.vertices[(edge + 1) % 3],
+    );
+    if (hit !== undefined) firstHit = Math.min(firstHit, hit);
+  }
+  if (Number.isFinite(firstHit)) return firstHit;
+  return pointInTriangle(end, polygon) ? 1 : undefined;
+}
+
+function segmentIntersectionFraction(a: Vec2, b: Vec2, c: Vec2, d: Vec2): number | undefined {
+  const rx = b.x - a.x;
+  const ry = b.y - a.y;
+  const sx = d.x - c.x;
+  const sy = d.y - c.y;
+  const denominator = rx * sy - ry * sx;
+  const qpx = c.x - a.x;
+  const qpy = c.y - a.y;
+  if (Math.abs(denominator) < 1e-9) {
+    if (Math.abs(qpx * ry - qpy * rx) >= 1e-9) return undefined;
+    const lengthSquared = rx * rx + ry * ry;
+    if (lengthSquared < 1e-12) return undefined;
+    const first = (qpx * rx + qpy * ry) / lengthSquared;
+    const second = first + (sx * rx + sy * ry) / lengthSquared;
+    const overlapStart = Math.max(0, Math.min(first, second));
+    const overlapEnd = Math.min(1, Math.max(first, second));
+    return overlapStart <= overlapEnd + 1e-9 ? overlapStart : undefined;
+  }
+  const t = (qpx * sy - qpy * sx) / denominator;
+  const u = (qpx * ry - qpy * rx) / denominator;
+  return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? t : undefined;
 }
 
 function playerHitCenter(player: SimPlayer): Vec2 {

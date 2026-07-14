@@ -116,7 +116,8 @@ between-tick player rendering, primary held-weapon pivots, and the standard
 native Fire-origin/creation-tick/render-lead path.
 Combat Knife throwing now follows the source ThrowWeapon frames, charge clamp,
 point-16 origin, thrown-knife speed/damage, seven-second lifetime, and
-weapon-thing recovery lifecycle.
+native per-tick bullet damping and weapon-thing recovery lifecycle. Stock-zero
+player-velocity inheritance receives a documented, capped 0.25 feel tune.
 
 This is not yet the complete Soldat engine. The audit deliberately calls out
 remaining work instead of hiding it behind plausible approximations: remaining

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   projectileBitmapVisible,
   projectileRenderGeometry,
+  thrownKnifeRenderPosition,
 } from "../src/shared/projectileRender";
 
 describe("native projectile presentation", () => {
@@ -39,5 +40,25 @@ describe("native projectile presentation", () => {
     expect(projectileBitmapVisible(1, 2)).toBe(false);
     expect(projectileBitmapVisible(1, 2.01)).toBe(true);
     expect(projectileBitmapVisible(2, 1)).toBe(true);
+  });
+
+  test("projects a thrown knife with native drag and pre-move gravity", () => {
+    const projectile = {
+      previousX: 0,
+      previousY: 0,
+      x: 9,
+      y: 0.135,
+    };
+
+    expect(thrownKnifeRenderPosition(projectile, -1)).toEqual({ x: 0, y: 0 });
+    expect(thrownKnifeRenderPosition(projectile, 0)).toEqual({ x: 9, y: 0.135 });
+    expect(thrownKnifeRenderPosition(projectile, 0.5)).toEqual({
+      x: 9 + 9 * 0.99 * 0.5,
+      y: 0.135 + (0.135 * 0.99 + 0.135) * 0.5,
+    });
+    expect(thrownKnifeRenderPosition(projectile, 1)).toEqual({
+      x: 9 + 9 * 0.99,
+      y: 0.135 + 0.135 * 0.99 + 0.135,
+    });
   });
 });

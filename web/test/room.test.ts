@@ -119,6 +119,49 @@ describe("capture the flag lifecycle", () => {
   });
 });
 
+describe("deadly map polygons", () => {
+  test("runs the authoritative self-death lifecycle instead of respawning immediately", async () => {
+    const config: RoomConfig = {
+      name: "Deadly Polygon Test", visibility: "public", modePolicy: "fixed", modes: ["ctf"],
+      mapPolicy: "fixed", maps: ["ctf_B2b.pms"], scoreLimit: 5,
+      timeLimitMinutes: 10, maxPlayers: 8, botCount: 0,
+    };
+    const room = await GameRoom.create({ id: "deadly-polygon-test", config });
+    const messages: ServerMessage[] = [];
+    room.addConnection({
+      id: "falling-player", transport: "websocket",
+      sendReliable: (json) => messages.push(JSON.parse(json) as ServerMessage),
+      sendUnreliable: (json) => messages.push(JSON.parse(json) as ServerMessage),
+    });
+    room.handleParsedMessage("falling-player", { type: "hello", protocol: PROTOCOL_VERSION });
+    const debug = room as unknown as {
+      players: Map<string, SimPlayer>;
+      map: PmsMap;
+      step(dt: number): void;
+    };
+    await waitFor(() => debug.players.size === 1);
+    messages.length = 0;
+
+    const deadly = debug.map.polygons.find((polygon) => polygon.type === 5)!;
+    const player = debug.players.get("falling-player")!;
+    player.x = deadly.vertices.reduce((sum, vertex) => sum + vertex.x, 0) / 3;
+    player.y = deadly.vertices.reduce((sum, vertex) => sum + vertex.y, 0) / 3;
+    player.vx = 0;
+    player.vy = 0;
+
+    debug.step(1 / 60);
+
+    expect(player).toMatchObject({ health: 0, deaths: 1, respawnCounter: 360 });
+    const events = messages
+      .filter((message) => message.type === "event")
+      .map((message) => message.event);
+    expect(events).toContainEqual(expect.objectContaining({
+      kind: "death", playerId: player.id, targetId: player.id,
+    }));
+    expect(events.some((event) => event.kind === "spawn")).toBe(false);
+  });
+});
+
 describe("knife-only deathmatch and weapon things", () => {
   test("spawns with a knife, throws exactly once, and retrieves it after native resistance", async () => {
     const config: RoomConfig = {
@@ -154,10 +197,14 @@ describe("knife-only deathmatch and weapon things", () => {
     player.input.aimX = player.x + 500;
     player.input.aimY = player.y;
     const shortThrow = spawnThrownKnife(-1, player, knife, 1, 0);
+    const lastMinimumThrow = spawnThrownKnife(-5, player, knife, 5, 15);
+    const firstChargedThrow = spawnThrownKnife(-6, player, knife, 6, 16);
     const fullThrow = spawnThrownKnife(-2, player, knife, 2, 30);
     expect(shortThrow.x).toBe(player.retainedPoint16X);
     expect(shortThrow.y).toBe(player.retainedPoint16Y);
     expect(shortThrow.vx).toBe(270);
+    expect(lastMinimumThrow.vx).toBe(270);
+    expect(firstChargedThrow.vx).toBe(303.75);
     expect(fullThrow.vx).toBe(540);
     expect(shortThrow.damage).toBe(96.75);
     expect(fullThrow.damage).toBe(193.5);
@@ -166,8 +213,15 @@ describe("knife-only deathmatch and weapon things", () => {
     player.fireVelocityX = 240;
     player.fireVelocityY = 60;
     const stockMovingThrow = spawnThrownKnife(-3, player, knife, 3, 30);
-    expect(stockMovingThrow.vx).toBe(540);
-    expect(stockMovingThrow.vy).toBe(0);
+    expect(stockMovingThrow.vx).toBe(600);
+    expect(stockMovingThrow.vy).toBe(15);
+    player.fireVelocityX = 600;
+    player.fireVelocityY = 0;
+    const cappedMovingThrow = spawnThrownKnife(-7, player, knife, 7, 30);
+    expect(cappedMovingThrow.vx).toBe(630);
+    expect(cappedMovingThrow.vy).toBe(0);
+    player.fireVelocityX = 240;
+    player.fireVelocityY = 60;
     const moddedMovingThrow = spawnThrownKnife(
       -4, player, { ...knife, inheritedVelocity: 0.5 }, 4, 30,
     );
@@ -179,11 +233,27 @@ describe("knife-only deathmatch and weapon things", () => {
     room.handleParsedMessage(player.id, {
       type: "input",
       input: {
-        ...createEmptyInput(), seq: 1, throwId: 1, throwChargeTicks: 30,
+        ...createEmptyInput(), seq: 1, throwWeapon: true,
         aimX: player.x + 500, aimY: player.y,
       },
     });
-    await waitFor(() => debug.projectiles.size === 1);
+    await waitFor(() => player.bodyAnimation === "throwWeapon");
+    expect(player.bodyAnimationSpeed).toBe(2);
+    expect(debug.projectiles.size).toBe(0);
+
+    room.handleParsedMessage(player.id, {
+      type: "input",
+      input: {
+        ...createEmptyInput(), seq: 2, throwId: 1, throwChargeTicks: 30,
+        // Simulate a dropped release packet: the next cumulative sample has
+        // already locally switched to Punch, but must still carry the throw.
+        weaponIndex: player.secondaryWeaponIndex!,
+        aimX: player.x + 500, aimY: player.y,
+      },
+    });
+    expect(debug.projectiles.size).toBe(0);
+    debug.step(1 / 60);
+    expect(debug.projectiles.size).toBe(1);
     const thrown = [...debug.projectiles.values()][0];
     expect(thrown).toMatchObject({ bulletStyle: 13, weaponName: "Combat Knife", pelletIndex: 0 });
     expect(thrown.fireId >>> 31).toBe(1);
@@ -191,9 +261,9 @@ describe("knife-only deathmatch and weapon things", () => {
 
     room.handleParsedMessage(player.id, {
       type: "input",
-      input: { ...createEmptyInput(), seq: 2, throwId: 1, throwChargeTicks: 30 },
+      input: { ...createEmptyInput(), seq: 3, throwId: 1, throwChargeTicks: 30 },
     });
-    await Promise.resolve();
+    debug.step(1 / 60);
     expect(debug.projectiles.size).toBe(1);
 
     debug.createWeaponPickup(thrown.weaponIndex, player.x, player.y, 0, 0, 1);
@@ -215,11 +285,17 @@ describe("knife-only deathmatch and weapon things", () => {
       ...fullThrow, id: 999, x: impactX, y: impactY, previousX: impactX,
       previousY: impactY, vx: 0, vy: 0, ttl: 6,
     });
+    player.input.aimX = player.x + 500;
+    player.input.aimY = player.y - 12;
     debug.step(1 / 60);
     expect(debug.projectiles.size).toBe(0);
-    expect([...debug.weaponPickups.values()][0]).toMatchObject({
+    const impactPickup = [...debug.weaponPickups.values()][0];
+    expect(impactPickup).toMatchObject({
       weaponName: "Combat Knife", ammo: 1,
     });
+    const nativePickupVelocity = thrownWeaponPickupVelocity(player);
+    expect(impactPickup.vx).toBeCloseTo(nativePickupVelocity.x, 5);
+    expect(impactPickup.vy).toBeCloseTo(nativePickupVelocity.y, 5);
   });
 
   test("drops an ordinary held weapon on native ThrowWeapon frame 19", async () => {

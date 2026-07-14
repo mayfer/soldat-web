@@ -35,6 +35,39 @@ export function projectileVelocityLed(bulletStyle: number): boolean {
 }
 
 /**
+ * Interpolate/extrapolate a style-13 projectile from two authoritative fixed
+ * ticks. BulletParts retains 99% velocity after each move, while gravity is
+ * added before the following move. Rendering stays linear between tick poses.
+ */
+export function thrownKnifeRenderPosition(
+  projectile: Pick<SnapshotProjectile, "x" | "y" | "previousX" | "previousY">,
+  elapsedTicks: number,
+): { x: number; y: number } {
+  const ticks = Math.max(-1, elapsedTicks);
+  if (ticks < 0) {
+    const t = ticks + 1;
+    return {
+      x: projectile.previousX + (projectile.x - projectile.previousX) * t,
+      y: projectile.previousY + (projectile.y - projectile.previousY) * t,
+    };
+  }
+
+  const wholeTicks = Math.floor(ticks);
+  const fraction = ticks - wholeTicks;
+  let x = projectile.x;
+  let y = projectile.y;
+  let dx = (projectile.x - projectile.previousX) * 0.99;
+  let dy = (projectile.y - projectile.previousY) * 0.99 + 0.06 * 2.25;
+  for (let tick = 0; tick < wholeTicks; tick += 1) {
+    x += dx;
+    y += dy;
+    dx *= 0.99;
+    dy = dy * 0.99 + 0.06 * 2.25;
+  }
+  return { x: x + dx * fraction, y: y + dy * fraction };
+}
+
+/**
  * TBullet.Render suppresses these bitmaps while TimeOutReal is within the
  * first two native ticks. `ageTicks` includes the creation tick.
  */

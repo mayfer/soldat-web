@@ -83,9 +83,16 @@ instead of projecting raw Euler motion into a slope; a 600-tick mild-slope lock
 and a real `ctf_B2b` seam are regression fixtures.
 
 Still missing are team/flag-carrier decisions, stateful background transitions,
-deadly/hurt/regen/lava/explosion polygon side effects, realistic fall damage,
+hurt/regen/lava/explosion polygon side effects, realistic fall damage,
 collision sound/particles, and `OnGroundPermanent`/LAW state. Those require
 new simulation state; they must not be guessed from polygon type alone.
+
+Deadly and bloody-deadly polygons now port the source's immediate self-kill,
+including the normal 360-tick death countdown, weapon/objective drops, and the
+server death event
+(`Sprites.pas:2522-2529,2613-2623,2887-2894,3021-3037`). The separate absolute
+sector-bound check remains the source's immediate no-death respawn
+(`Sprites.pas:3399-3422`).
 
 ## Rendering and presentation
 
@@ -163,19 +170,36 @@ speed 2 and releases when F is lifted or frame 16 is reached
 source velocity-dependent hit multiplier.
 
 Thrown knives use bullet style 13, the seven-second bullet timeout, native
-gravity scale, and the source spinning knife/knife2 bitmaps. Map or player
-impact converts the projectile into a Combat Knife weapon thing. Held weapons
-also become things on F/drop or death. Things last `GUNRESISTTIME` (20 seconds)
-and cannot be recovered during their first 30 ticks; pickup requires the
-current weapon to be Punch/NOWEAPON (`Things.pas:1668-1676,1897-1936`). These
-entities and both weapon slots travel in the compact snapshot datagram.
+gravity scale, `BulletParts.EDamping = 0.99`, and the source spinning
+knife/knife2 bitmaps. Damage uses damped impact speed and the native 500/900
+unit HitMultiply reductions. Swept map tests stop thin-wall tunneling and
+truncate the player-hit segment at the first wall. Map or player impact
+converts the projectile into a Combat Knife weapon thing using the owner's
+current velocity and aim kick. Friendly-fire-protected teammates still stop
+the knife without taking damage, and its owner becomes vulnerable after the
+native 20-tick grace period. Held weapons also become things on F/drop or death.
+Things last `GUNRESISTTIME` (20 seconds) and cannot be recovered during their
+first 30 ticks; pickup requires the current weapon to be Punch/NOWEAPON
+(`Things.pas:1668-1676,1897-1936`). These entities and both weapon slots travel
+in the compact snapshot datagram.
+
+The 1.8 normal and realistic configs both set Combat Knife
+`InheritedVelocity = 0`, even though `Control.pas` supports the term. This port
+deliberately applies a restrained `0.25` player-velocity contribution for the
+stock zero value, capped at 1.5 native units/tick, so movement influences a
+throw without jet speed dominating it. Explicit nonzero weapon-mod values are
+preserved verbatim. This is an intentional feel tune, not a source-parity
+claim (`Weapons.pas:705-722,1090-1107,1300-1314`; `Control.pas:728-736`).
 
 Throw commands use a cumulative `throwId` distinct from firearm `fireId`. The
 predicted and authoritative thrown knife share a reserved identity bit and the
 normal projectile error decay, so superseded input datagrams cannot erase a
-throw or leave duplicate client/server knives. Knife-Only Deathmatch enforces
-Combat Knife + Punch spawn loadouts, clears old weapon things at round/map
-boundaries, and otherwise uses Deathmatch scoring.
+throw or leave duplicate client/server knives. The server retains the original
+knife/aim command until the post-Euler player phase even if a later datagram
+already reports Punch; local extrapolation uses the same drag and terrain-stop
+time as authority. Knife-Only Deathmatch enforces Combat Knife + Punch spawn
+loadouts, clears old weapon things at round/map boundaries, and otherwise uses
+Deathmatch scoring.
 
 Spread, recoil/bink, special fire restrictions, dual-Eagle placement, exact
 per-style bullet physics/hit logic, and the remaining weapon/body animation
