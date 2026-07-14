@@ -5,6 +5,7 @@ import {
   chooseNext,
   inferredMapModes,
   isTeamMode,
+  objectivePresentationPosition,
   sanitizeRoomConfig,
 } from "../src/shared/gameModes";
 
@@ -40,5 +41,25 @@ describe("classic Soldat room modes", () => {
   test("rotates without repeating until the list wraps", () => {
     expect(chooseNext(["a", "b", "c"], "a")).toBe("b");
     expect(chooseNext(["a", "b", "c"], "c")).toBe("a");
+  });
+
+  test("presents a carried flag from the smoothed carrier instead of stale server coordinates", () => {
+    const objective = {
+      kind: "bravo" as const,
+      team: 2 as const,
+      status: "carried" as const,
+      carrierId: "carrier",
+      x: 100,
+      y: 200,
+      baseX: 100,
+      baseY: 200,
+      returnTicks: 0,
+    };
+    expect(objectivePresentationPosition(
+      objective,
+      { id: "carrier", x: 410.5, y: -32.25 },
+      { x: 3.5, y: -11.75 },
+    )).toEqual({ x: 414, y: -44 });
+    expect(objectivePresentationPosition(objective, undefined)).toEqual({ x: 100, y: 200 });
   });
 });

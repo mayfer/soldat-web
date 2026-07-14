@@ -77,6 +77,20 @@ export type ObjectiveState = {
   returnTicks: number;
 };
 
+export function objectivePresentationPosition(
+  objective: ObjectiveState,
+  carrier: { id: string; x: number; y: number } | undefined,
+  attachmentOffset: { x: number; y: number } = { x: 0, y: 0 },
+): { x: number; y: number } {
+  if (objective.status !== "carried" || !objective.carrierId || carrier?.id !== objective.carrierId) {
+    return { x: objective.x, y: objective.y };
+  }
+  return {
+    x: carrier.x + attachmentOffset.x,
+    y: carrier.y + attachmentOffset.y,
+  };
+}
+
 export type RoundState = {
   mode: GameMode;
   modeLabel: string;

@@ -58,7 +58,7 @@ import type {
   RememberedRoomCredential,
 } from "../src/shared/protocol";
 import { PROTOCOL_VERSION } from "../src/shared/protocol";
-import { GAME_MODES, MODE_LABELS, defaultScoreLimit, inferredMapModes, type GameMode, type RoomSummary, type RoundState } from "../src/shared/gameModes";
+import { GAME_MODES, MODE_LABELS, defaultScoreLimit, inferredMapModes, objectivePresentationPosition, type GameMode, type RoomSummary, type RoundState } from "../src/shared/gameModes";
 import {
   decodeSnapshotDatagram,
   isSnapshotDatagram,
@@ -1029,7 +1029,7 @@ function draw(now = 0): void {
   drawShells(viewBounds);
   drawProjectiles(projectiles, viewBounds);
   drawWeaponPickups(snapshots.pickups, viewBounds);
-  drawObjectives(viewBounds);
+  drawObjectives(players, viewBounds);
   drawJetTrails(viewBounds);
   drawPlayers(players, viewBounds);
   drawWorldParticles(viewBounds);
@@ -1039,15 +1039,23 @@ function draw(now = 0): void {
   drawDefaultInterface(local);
 }
 
-function drawObjectives(viewBounds: Bounds): void {
+function drawObjectives(players: SnapshotPlayer[], viewBounds: Bounds): void {
   if (!roundState) return;
   for (const objective of roundState.objectives) {
-    if (objective.x < viewBounds.minX - 40 || objective.x > viewBounds.maxX + 40 || objective.y < viewBounds.minY - 40 || objective.y > viewBounds.maxY + 40) continue;
+    const carrier = objective.carrierId
+      ? players.find((player) => player.id === objective.carrierId)
+      : undefined;
+    const position = objectivePresentationPosition(
+      objective,
+      carrier,
+      carrier ? gostekFlagAttachmentOffset(carrier) : undefined,
+    );
+    if (position.x < viewBounds.minX - 40 || position.x > viewBounds.maxX + 40 || position.y < viewBounds.minY - 40 || position.y > viewBounds.maxY + 40) continue;
     const color = objective.kind === "alpha" ? "#e3443e"
       : objective.kind === "bravo" ? "#3d8eff"
       : objective.kind === "bow" ? "#d2a65a" : "#f5df3d";
     context.save();
-    context.translate(objective.x, objective.y);
+    context.translate(position.x, position.y);
     context.strokeStyle = "#17120b";
     context.fillStyle = color;
     context.lineWidth = 2;
@@ -2590,6 +2598,23 @@ function weaponIndexFromKey(code: string): number | undefined {
 }
 
 function drawGostek(player: SnapshotPlayer, direction: -1 | 1): void {
+  const pose = gostekPoseForPlayer(player, direction);
+  const records = createGostekCoreDrawRecords(pose, direction);
+  let equipmentDrawn = false;
+
+  for (const record of records) {
+    if (!equipmentDrawn && record.definition.equipmentLayer === "inFrontOfEquipment") {
+      drawHeldWeapon(player, pose, direction);
+      equipmentDrawn = true;
+    }
+    drawGostekCoreRecord(player, record);
+  }
+  if (!equipmentDrawn) {
+    drawHeldWeapon(player, pose, direction);
+  }
+}
+
+function gostekPoseForPlayer(player: SnapshotPlayer, direction: -1 | 1): GostekSkeletonPose {
   const pose = composeGostekSkeleton(
     {
       origin: { x: 0, y: 0 },
@@ -2612,19 +2637,14 @@ function drawGostek(player: SnapshotPlayer, direction: -1 | 1): void {
     x: player.retainedPoint16X - player.x,
     y: player.retainedPoint16Y - player.y,
   };
-  const records = createGostekCoreDrawRecords(pose, direction);
-  let equipmentDrawn = false;
+  return pose;
+}
 
-  for (const record of records) {
-    if (!equipmentDrawn && record.definition.equipmentLayer === "inFrontOfEquipment") {
-      drawHeldWeapon(player, pose, direction);
-      equipmentDrawn = true;
-    }
-    drawGostekCoreRecord(player, record);
-  }
-  if (!equipmentDrawn) {
-    drawHeldWeapon(player, pose, direction);
-  }
+function gostekFlagAttachmentOffset(player: SnapshotPlayer): Vec2 {
+  // Things.pas attaches a carried flag's Skeleton.Pos[1] to the carrier's
+  // Gostek Skeleton.Pos[8]. This pose is already interpolated for remote
+  // players and predicted for the local player.
+  return gostekPoseForPlayer(player, player.direction).points[7] ?? { x: 0, y: 0 };
 }
 
 function drawGostekCoreRecord(

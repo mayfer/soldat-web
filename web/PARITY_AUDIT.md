@@ -218,7 +218,10 @@ The objective implementation follows the source constants and branches:
 
 - CTF uses spawn teams 5/6, `BASE_RADIUS=75`, `TOUCHDOWN_RADIUS=28`, enemy
   take/carry, death or disconnect drop, teammate return, own-flag-at-base
-  capture gating, and the native 25-second `FLAG_TIMEOUT`.
+  capture gating, and the native 25-second `FLAG_TIMEOUT`. Carried-flag
+  presentation follows the carrier's interpolated/predicted Gostek point 8,
+  matching the source `Skeleton.Pos[1]` attachment instead of stepping at the
+  20 Hz objective snapshot rate (`Things.pas:750-761`).
 - Pointmatch uses the yellow flag (spawn team 14), doubles a carrier's kill
   value, and applies the source 1/2/4/8/16/32 multikill ladder over the native
   180-tick interval (`Sprites.pas:1656-1684`).
