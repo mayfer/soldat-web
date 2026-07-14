@@ -64,6 +64,10 @@ Useful narrower checks are `bun run test` and `bun run typecheck`.
 
 - Bun owns rooms, validates inputs, and advances the authoritative world at
   exact 60 Hz ticks.
+- Room-selected bots load the original `.bot` profiles and run the native
+  `AI.pas` distance-band and PMS-waypoint decisions on that same authoritative
+  tick. Bots are soft occupants: a joining human evicts one before the room is
+  considered full, and the configured bot population returns when space opens.
 - The native `@fails-components/webtransport` HTTP/3 listener connects each
   WebTransport session to the room registry; the versioned hello then routes
   it directly to the selected authoritative room. There is no WebSocket proxy

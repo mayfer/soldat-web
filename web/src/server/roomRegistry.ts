@@ -1,4 +1,4 @@
-import { parseClientMessage, type ClientMessage } from "../shared/protocol";
+import { PROTOCOL_VERSION, parseClientMessage, type ClientMessage } from "../shared/protocol";
 import {
   DEFAULT_ROOM_CONFIG,
   sanitizeRoomConfig,
@@ -126,7 +126,11 @@ export class RoomRegistry {
       this.rejectPending(id, "Private room key is invalid");
       return;
     }
-    if (room.playerCount >= room.config.maxPlayers) {
+    if (message.protocol !== PROTOCOL_VERSION) {
+      this.rejectPending(id, `Protocol mismatch (server ${PROTOCOL_VERSION}, client ${message.protocol})`);
+      return;
+    }
+    if (!room.prepareHumanSlot()) {
       this.rejectPending(id, "That room is full");
       return;
     }
@@ -143,9 +147,9 @@ export class RoomRegistry {
 
   private sortRooms(rooms: RoomSummary[]): RoomSummary[] {
     return rooms.sort((a, b) => {
-      const aGroup = a.playerCount > 0 ? 0 : a.permanent ? 1 : 2;
-      const bGroup = b.playerCount > 0 ? 0 : b.permanent ? 1 : 2;
-      return aGroup - bGroup || b.playerCount - a.playerCount || a.name.localeCompare(b.name);
+      const aGroup = a.humanPlayerCount > 0 ? 0 : a.permanent ? 1 : 2;
+      const bGroup = b.humanPlayerCount > 0 ? 0 : b.permanent ? 1 : 2;
+      return aGroup - bGroup || b.humanPlayerCount - a.humanPlayerCount || a.name.localeCompare(b.name);
     });
   }
 }

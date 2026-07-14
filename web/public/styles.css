@@ -57,7 +57,7 @@ body {
 .create-room > label:not(.check) { display: grid; grid-template-columns: 90px 1fr; align-items: center; gap: 8px; color: #b9bdbd; font-size: 12px; }
 .check { display: flex; align-items: center; gap: 8px; color: #aeb3b3; font-size: 11px; }
 .check input { width: 16px; height: 16px; }
-.compact-fields { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.compact-fields { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
 .compact-fields label { display: grid; gap: 4px; color: #9da2a2; font-size: 10px; }
 .primary { border-color: #8e873e; background: #625d29; color: #fff8bc; }
 .lobby-error { min-height: 16px; margin: 0; color: #ff8d82; font-size: 11px; }

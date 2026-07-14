@@ -41,6 +41,13 @@ import {
 import { BASE_ROOT, DEFAULT_MAP, loadMap, normalizeMapName } from "./maps";
 import { loadGostekAnimations } from "./gostekAnimations";
 import {
+  controlBot,
+  createBotBrain,
+  loadBotProfiles,
+  type BotBrain,
+  type BotProfile,
+} from "./bots";
+import {
   DEFAULT_ROOM_CONFIG,
   MODE_LABELS,
   TEAM_ALPHA,
@@ -100,6 +107,8 @@ export class GameRoom {
   private readonly gostekAnimations: GostekAnimationLibrary;
   private readonly connections = new Map<string, RoomConnection>();
   private readonly players = new Map<string, SimPlayer>();
+  private readonly bots = new Map<string, BotBrain>();
+  private readonly botProfiles: BotProfile[];
   private readonly projectiles = new Map<number, SimProjectile>();
   private readonly weaponPickups = new Map<number, SimWeaponPickup>();
   private readonly helloReceived = new Set<string>();
@@ -111,6 +120,7 @@ export class GameRoom {
   private nextEventId = 1;
   private nextProjectileId = 1;
   private nextPickupId = 1;
+  private nextBotId = 1;
   private snapshotAccumulator = 0;
   private clockAccumulator = 0;
   private lastClockAt = 0;
@@ -128,6 +138,7 @@ export class GameRoom {
     map: PmsMap,
     weapons: WeaponDefinition[],
     gostekAnimations: GostekAnimationLibrary,
+    botProfiles: BotProfile[],
     options: GameRoomOptions,
   ) {
     this.id = options.id ?? "general";
@@ -136,6 +147,7 @@ export class GameRoom {
     this.map = map;
     this.weapons = weapons;
     this.gostekAnimations = gostekAnimations;
+    this.botProfiles = botProfiles;
     this.mode = this.config.modes[0] ?? "deathmatch";
     this.roundTicksRemaining = this.config.timeLimitMinutes * 60 * 60;
     this.resetObjectives();
@@ -143,18 +155,22 @@ export class GameRoom {
 
   static async create(options: GameRoomOptions = {}): Promise<GameRoom> {
     const mapName = options.config?.maps[0] ?? DEFAULT_MAP;
-    const [map, weapons, gostekAnimations] = await Promise.all([
+    const [map, weapons, gostekAnimations, botProfiles] = await Promise.all([
       loadMap(mapName),
       loadWeapons(),
       loadGostekAnimations(),
+      loadBotProfiles(),
     ]);
-    const room = new GameRoom(map, weapons, gostekAnimations, options);
+    const room = new GameRoom(map, weapons, gostekAnimations, botProfiles, options);
     room.mapName = mapName;
     room.resetObjectives();
+    room.restoreConfiguredBots();
     return room;
   }
 
   get playerCount(): number { return this.players.size; }
+  get botPlayerCount(): number { return this.bots.size; }
+  get humanPlayerCount(): number { return this.playerCount - this.botPlayerCount; }
 
   summary(): RoomSummary {
     return {
@@ -162,12 +178,14 @@ export class GameRoom {
       name: this.config.name,
       visibility: this.config.visibility,
       playerCount: this.playerCount,
+      humanPlayerCount: this.humanPlayerCount,
+      botPlayerCount: this.botPlayerCount,
       maxPlayers: this.config.maxPlayers,
       mode: this.mode,
       modeLabel: MODE_LABELS[this.mode],
       map: this.mapName,
       permanent: this.permanent,
-      empty: this.playerCount === 0,
+      empty: this.humanPlayerCount === 0,
     };
   }
 
@@ -203,6 +221,59 @@ export class GameRoom {
     this.lastFiredClientId.delete(id);
     this.lastThrowId.delete(id);
     this.pendingWeaponDrops.delete(id);
+    this.restoreConfiguredBots();
+  }
+
+  /** Bots are soft occupants: evict one before testing human capacity. */
+  prepareHumanSlot(): boolean {
+    if (this.humanPlayerCount >= this.config.maxPlayers) return false;
+    if (this.playerCount >= this.config.maxPlayers) {
+      const botId = this.bots.keys().next().value as string | undefined;
+      if (botId) this.removeBot(botId);
+    }
+    return this.playerCount < this.config.maxPlayers;
+  }
+
+  private addBot(): void {
+    if (this.playerCount >= this.config.maxPlayers || this.botProfiles.length === 0) return;
+    const ordinal = this.nextBotId++;
+    const profile = this.botProfiles[(ordinal - 1) % this.botProfiles.length];
+    const id = `bot:${this.id}:${ordinal}`;
+    const team = this.assignTeam();
+    const knife = this.weaponIndex("Combat Knife", DEFAULT_WEAPON_INDEX);
+    const punch = this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX);
+    const favorite = this.weaponIndex(profile.favoriteWeapon, DEFAULT_WEAPON_INDEX);
+    const primary = this.mode === "knifeDeathmatch" ? knife : favorite;
+    const player = createPlayer(id, profile.name, colorForTeam(team, profile.color), this.map, primary, team);
+    player.primaryWeaponIndex = primary;
+    player.secondaryWeaponIndex = this.mode === "knifeDeathmatch" ? punch : knife;
+    player.simulationTick = this.tick;
+    initializePlayerGostekSkeleton(player, this.gostekAnimations);
+    this.players.set(id, player);
+    this.bots.set(id, createBotBrain(profile, ordinal * 0x9e3779b1));
+    this.lastInputTick.set(id, this.tick);
+    this.lastFiredClientId.set(id, 0);
+    this.lastThrowId.set(id, 0);
+  }
+
+  private removeBot(id: string): void {
+    this.dropObjectiveForPlayer(id);
+    this.players.delete(id);
+    this.bots.delete(id);
+    this.lastInputTick.delete(id);
+    this.lastFiredClientId.delete(id);
+    this.lastThrowId.delete(id);
+    this.pendingWeaponDrops.delete(id);
+  }
+
+  private restoreConfiguredBots(): void {
+    const desired = Math.min(this.config.botCount, Math.max(0, this.config.maxPlayers - this.humanPlayerCount));
+    while (this.bots.size < desired) this.addBot();
+    while (this.bots.size > desired) {
+      const id = this.bots.keys().next().value as string | undefined;
+      if (!id) break;
+      this.removeBot(id);
+    }
   }
 
   handleRawMessage(id: string, raw: string | Uint8Array): void {
@@ -417,7 +488,10 @@ export class GameRoom {
   private resetPlayerWeapons(player: SimPlayer): void {
     const knife = this.weaponIndex("Combat Knife", DEFAULT_WEAPON_INDEX);
     const punch = this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX);
-    const primary = this.mode === "knifeDeathmatch" ? knife : DEFAULT_WEAPON_INDEX;
+    const profile = this.bots.get(player.id)?.profile;
+    const primary = this.mode === "knifeDeathmatch"
+      ? knife
+      : profile ? this.weaponIndex(profile.favoriteWeapon, DEFAULT_WEAPON_INDEX) : DEFAULT_WEAPON_INDEX;
     player.primaryWeaponIndex = primary;
     player.secondaryWeaponIndex = this.mode === "knifeDeathmatch" ? punch : knife;
     player.weaponIndex = primary;
@@ -780,6 +854,24 @@ export class GameRoom {
 
   private step(dt: number): void {
     this.tick += 1;
+    for (const [id, brain] of this.bots) {
+      const player = this.players.get(id);
+      if (!player) continue;
+      const previousThrowId = player.input.throwId;
+      player.input = controlBot(player, brain, {
+        mode: this.mode,
+        map: this.map,
+        weapons: this.weapons,
+        players: this.players.values(),
+        objectives: this.objectives,
+        pickups: this.weaponPickups.values(),
+      });
+      this.lastInputTick.set(id, this.tick);
+      if (player.input.throwId > previousThrowId) {
+        this.lastThrowId.set(id, player.input.throwId);
+        this.beginWeaponThrow(player, player.input.throwId, player.input.throwChargeTicks);
+      }
+    }
     for (const player of this.players.values()) {
       if (player.health <= 0) {
         // Cancel any shot identities that arrived too late to be legal before

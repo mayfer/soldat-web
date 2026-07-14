@@ -35,6 +35,47 @@ describe("room registry", () => {
     await waitFor(() => messages.some((message) => message.type === "welcome"));
     expect(messages.find((message) => message.type === "welcome")).toMatchObject({ roomId: created.room.id });
   });
+
+  test("bots yield full-room slots to humans and return after humans leave", async () => {
+    registry = await RoomRegistry.create();
+    const created = await registry.createRoom({
+      name: "Bot Handoff", modes: ["deathmatch"], maps: ["Arena.pms"],
+      maxPlayers: 2, botCount: 2,
+    });
+    expect(created.room).toMatchObject({
+      playerCount: 2, humanPlayerCount: 0, botPlayerCount: 2, empty: true,
+    });
+
+    for (const id of ["human-one", "human-two"]) {
+      const messages: ServerMessage[] = [];
+      registry.addConnection({
+        id, transport: "websocket",
+        sendReliable: (json) => messages.push(JSON.parse(json)), sendUnreliable: () => undefined,
+      });
+      registry.handleParsedMessage(id, {
+        type: "hello", protocol: PROTOCOL_VERSION, roomId: created.room.id,
+      });
+      await waitFor(() => messages.some((message) => message.type === "welcome"));
+    }
+    expect(registry.publicRooms().find((room) => room.id === created.room.id)).toMatchObject({
+      playerCount: 2, humanPlayerCount: 2, botPlayerCount: 0,
+    });
+
+    const rejected: ServerMessage[] = [];
+    registry.addConnection({
+      id: "human-three", transport: "websocket",
+      sendReliable: (json) => rejected.push(JSON.parse(json)), sendUnreliable: () => undefined,
+    });
+    registry.handleParsedMessage("human-three", {
+      type: "hello", protocol: PROTOCOL_VERSION, roomId: created.room.id,
+    });
+    expect(rejected[0]).toMatchObject({ type: "notice", message: "That room is full" });
+
+    registry.removeConnection("human-one");
+    expect(registry.publicRooms().find((room) => room.id === created.room.id)).toMatchObject({
+      playerCount: 2, humanPlayerCount: 1, botPlayerCount: 1,
+    });
+  });
 });
 
 async function waitFor(predicate: () => boolean): Promise<void> {

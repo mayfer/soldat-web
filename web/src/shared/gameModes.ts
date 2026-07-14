@@ -47,6 +47,8 @@ export type RoomConfig = {
   scoreLimit: number;
   timeLimitMinutes: number;
   maxPlayers: number;
+  /** Desired bot population. Bots yield their slots to joining humans. */
+  botCount: number;
 };
 
 export type RoomSummary = {
@@ -54,6 +56,8 @@ export type RoomSummary = {
   name: string;
   visibility: RoomVisibility;
   playerCount: number;
+  humanPlayerCount: number;
+  botPlayerCount: number;
   maxPlayers: number;
   mode: GameMode;
   modeLabel: string;
@@ -112,6 +116,7 @@ export const DEFAULT_ROOM_CONFIG: RoomConfig = {
   scoreLimit: 0,
   timeLimitMinutes: 10,
   maxPlayers: 16,
+  botCount: 0,
 };
 
 export function isGameMode(value: unknown): value is GameMode {
@@ -164,6 +169,7 @@ export function sanitizeRoomConfig(value: unknown, availableMaps: readonly strin
     : [];
   const modePolicy = input.modePolicy === "shuffle" ? "shuffle" : "fixed";
   const mapPolicy = input.mapPolicy === "rotate" ? "rotate" : "fixed";
+  const maxPlayers = boundedInteger(input.maxPlayers, 2, 32, 16);
   return {
     name: typeof input.name === "string" && input.name.trim()
       ? input.name.trim().slice(0, 40)
@@ -175,7 +181,8 @@ export function sanitizeRoomConfig(value: unknown, availableMaps: readonly strin
     maps: mapPolicy === "fixed" ? [maps[0] ?? availableMaps[0]].filter(Boolean) : (maps.length ? maps : [...availableMaps]),
     scoreLimit: boundedInteger(input.scoreLimit, 1, 500, 30),
     timeLimitMinutes: boundedInteger(input.timeLimitMinutes, 1, 60, 10),
-    maxPlayers: boundedInteger(input.maxPlayers, 2, 32, 16),
+    maxPlayers,
+    botCount: boundedInteger(input.botCount, 0, maxPlayers, 0),
   };
 }
 

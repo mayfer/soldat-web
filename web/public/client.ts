@@ -197,6 +197,7 @@ const rotateMapsElement = document.querySelector<HTMLInputElement>("#rotateMaps"
 const roomScoreLimitElement = document.querySelector<HTMLInputElement>("#roomScoreLimit");
 const roomTimeLimitElement = document.querySelector<HTMLInputElement>("#roomTimeLimit");
 const roomMaxPlayersElement = document.querySelector<HTMLInputElement>("#roomMaxPlayers");
+const roomBotCountElement = document.querySelector<HTMLInputElement>("#roomBotCount");
 const lobbyErrorElement = document.querySelector<HTMLElement>("#lobbyError");
 const gameModeElement = document.querySelector<HTMLElement>("#gameMode");
 const roundStatusElement = document.querySelector<HTMLElement>("#roundStatus");
@@ -218,7 +219,7 @@ if (
   || !refreshRoomsElement || !createRoomFormElement || !roomNameElement
   || !roomVisibilityElement || !roomModeElement || !shuffleModesElement
   || !roomMapElement || !rotateMapsElement || !roomScoreLimitElement
-  || !roomTimeLimitElement || !roomMaxPlayersElement || !lobbyErrorElement
+  || !roomTimeLimitElement || !roomMaxPlayersElement || !roomBotCountElement || !lobbyErrorElement
   || !gameModeElement || !roundStatusElement || !leaveRoomElement
 ) {
   throw new Error("Missing DOM nodes");
@@ -250,6 +251,7 @@ const rotateMaps = rotateMapsElement;
 const roomScoreLimit = roomScoreLimitElement;
 const roomTimeLimit = roomTimeLimitElement;
 const roomMaxPlayers = roomMaxPlayersElement;
+const roomBotCount = roomBotCountElement;
 const lobbyError = lobbyErrorElement;
 const gameModeLabel = gameModeElement;
 const roundStatusLabel = roundStatusElement;
@@ -436,11 +438,11 @@ function renderRoomList(container: HTMLElement, rooms: RoomSummary[], remembered
     details.append(title, subtitle);
     const count = document.createElement("span");
     count.className = "room-count";
-    count.textContent = `${room.playerCount}/${room.maxPlayers}`;
+    count.textContent = `${room.playerCount}/${room.maxPlayers}${room.botPlayerCount ? ` · ${room.botPlayerCount} bot${room.botPlayerCount === 1 ? "" : "s"}` : ""}`;
     const join = document.createElement("button");
     join.type = "button";
-    join.textContent = room.playerCount >= room.maxPlayers ? "Full" : "Join";
-    join.disabled = room.playerCount >= room.maxPlayers;
+    join.textContent = room.humanPlayerCount >= room.maxPlayers ? "Full" : "Join";
+    join.disabled = room.humanPlayerCount >= room.maxPlayers;
     join.addEventListener("click", () => {
       const token = remembered.find((credential) => credential.id === room.id)?.token;
       void joinRoom(room, token);
@@ -466,6 +468,7 @@ async function createAndJoinRoom(): Promise<void> {
         scoreLimit: Number(roomScoreLimit.value),
         timeLimitMinutes: Number(roomTimeLimit.value),
         maxPlayers: Number(roomMaxPlayers.value),
+        botCount: Number(roomBotCount.value),
       }),
     });
     if (response.token) rememberPrivateRoom(response.room.id, response.token);

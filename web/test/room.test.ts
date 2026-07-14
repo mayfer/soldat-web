@@ -72,7 +72,7 @@ describe("capture the flag lifecycle", () => {
     const config: RoomConfig = {
       name: "CTF Test", visibility: "public", modePolicy: "fixed", modes: ["ctf"],
       mapPolicy: "fixed", maps: ["ctf_B2b.pms"], scoreLimit: 5,
-      timeLimitMinutes: 10, maxPlayers: 16,
+      timeLimitMinutes: 10, maxPlayers: 16, botCount: 0,
     };
     const room = await GameRoom.create({ id: "ctf-test", config });
     for (const id of ["alpha-player", "bravo-player"]) {
@@ -124,7 +124,7 @@ describe("knife-only deathmatch and weapon things", () => {
     const config: RoomConfig = {
       name: "Knife Test", visibility: "public", modePolicy: "fixed", modes: ["knifeDeathmatch"],
       mapPolicy: "fixed", maps: ["Arena.pms"], scoreLimit: 30,
-      timeLimitMinutes: 10, maxPlayers: 8,
+      timeLimitMinutes: 10, maxPlayers: 8, botCount: 0,
     };
     const room = await GameRoom.create({ id: "knife-test", config });
     room.addConnection({
@@ -213,7 +213,7 @@ describe("knife-only deathmatch and weapon things", () => {
     const config: RoomConfig = {
       name: "Drop Test", visibility: "public", modePolicy: "fixed", modes: ["deathmatch"],
       mapPolicy: "fixed", maps: ["Arena.pms"], scoreLimit: 30,
-      timeLimitMinutes: 10, maxPlayers: 8,
+      timeLimitMinutes: 10, maxPlayers: 8, botCount: 0,
     };
     const room = await GameRoom.create({ id: "drop-test", config });
     room.addConnection({

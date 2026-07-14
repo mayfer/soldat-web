@@ -30,11 +30,11 @@ describe("classic Soldat room modes", () => {
     const config = sanitizeRoomConfig({
       name: "  Private CTF  ", visibility: "private", modePolicy: "fixed",
       modes: ["ctf", "bogus"], mapPolicy: "fixed", maps: ["ctf_B2b.pms", "missing.pms"],
-      scoreLimit: 99999, timeLimitMinutes: -4, maxPlayers: 100,
+      scoreLimit: 99999, timeLimitMinutes: -4, maxPlayers: 100, botCount: 999,
     }, ["Arena.pms", "ctf_B2b.pms"]);
     expect(config).toMatchObject({
       name: "Private CTF", visibility: "private", modes: ["ctf"], maps: ["ctf_B2b.pms"],
-      scoreLimit: 500, timeLimitMinutes: 1, maxPlayers: 32,
+      scoreLimit: 500, timeLimitMinutes: 1, maxPlayers: 32, botCount: 32,
     });
   });
 
