@@ -5,9 +5,10 @@ import {
   type SoldatAnimationName,
 } from "./sim";
 import type { WeaponListResponse } from "./weapons";
+import type { RoundState, RoomConfig, RoomSummary, TeamId } from "./gameModes";
 
-// v6 adds stable fire/pellet identities for predicted projectile reconciliation.
-export const PROTOCOL_VERSION = 6;
+// v7 adds room routing, classic mode state, teams, and objectives.
+export const PROTOCOL_VERSION = 7;
 
 export type TransportName = "websocket" | "webtransport";
 
@@ -16,6 +17,8 @@ export type ClientHelloMessage = {
   protocol: number;
   name?: string;
   map?: string;
+  roomId?: string;
+  roomToken?: string;
 };
 
 export type ClientInputMessage = {
@@ -27,15 +30,19 @@ export type ClientRespawnMessage = {
   type: "respawn";
 };
 
+export type ClientTeamMessage = { type: "team"; team: TeamId };
+
 export type ClientMessage =
   | ClientHelloMessage
   | ClientInputMessage
-  | ClientRespawnMessage;
+  | ClientRespawnMessage
+  | ClientTeamMessage;
 
 export type SnapshotPlayer = {
   id: string;
   name: string;
   color: string;
+  team: TeamId;
   x: number;
   y: number;
   vx: number;
@@ -133,6 +140,7 @@ export type ServerWelcomeMessage = {
   map: string;
   tick: number;
   transport: TransportName;
+  roomId: string;
 };
 
 export type ServerMapChangedMessage = {
@@ -147,6 +155,7 @@ export type ServerSnapshotMessage = {
   serverTime: number;
   players: SnapshotPlayer[];
   projectiles: SnapshotProjectile[];
+  round: RoundState;
 };
 
 export type ServerNoticeMessage = {
@@ -183,6 +192,11 @@ export type WebTransportConfigResponse = {
   certificateHash?: string;
 };
 
+export type RoomListResponse = { rooms: RoomSummary[] };
+export type RoomCreateRequest = Partial<RoomConfig>;
+export type RoomCreateResponse = { room: RoomSummary; token?: string };
+export type RememberedRoomCredential = { id: string; token: string };
+
 export type { WeaponListResponse };
 
 export function parseClientMessage(value: unknown): ClientMessage | undefined {
@@ -195,7 +209,9 @@ export function parseClientMessage(value: unknown): ClientMessage | undefined {
       if (
         !Number.isSafeInteger(value.protocol) ||
         (value.name !== undefined && typeof value.name !== "string") ||
-        (value.map !== undefined && typeof value.map !== "string")
+        (value.map !== undefined && typeof value.map !== "string") ||
+        (value.roomId !== undefined && typeof value.roomId !== "string") ||
+        (value.roomToken !== undefined && typeof value.roomToken !== "string")
       ) {
         return undefined;
       }
@@ -204,6 +220,8 @@ export function parseClientMessage(value: unknown): ClientMessage | undefined {
         protocol: value.protocol as number,
         ...(value.name === undefined ? {} : { name: value.name as string }),
         ...(value.map === undefined ? {} : { map: value.map as string }),
+        ...(value.roomId === undefined ? {} : { roomId: value.roomId as string }),
+        ...(value.roomToken === undefined ? {} : { roomToken: value.roomToken as string }),
       };
     case "input": {
       const input = parseInputState(value.input);
@@ -211,6 +229,10 @@ export function parseClientMessage(value: unknown): ClientMessage | undefined {
     }
     case "respawn":
       return { type: "respawn" };
+    case "team":
+      return Number.isSafeInteger(value.team) && (value.team as number) >= 0 && (value.team as number) <= 4
+        ? { type: "team", team: value.team as TeamId }
+        : undefined;
     default:
       return undefined;
   }

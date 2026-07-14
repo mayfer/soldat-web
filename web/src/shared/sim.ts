@@ -11,6 +11,7 @@ import {
   reloadSeconds,
   type WeaponDefinition,
 } from "./weapons";
+import type { TeamId } from "./gameModes";
 
 export type InputState = {
   seq: number;
@@ -49,6 +50,8 @@ export type SimPlayer = {
   id: string;
   name: string;
   color: string;
+  /** Native player team: 0 none, 1 Alpha, 2 Bravo, 3 Charlie, 4 Delta. */
+  team?: TeamId;
   x: number;
   y: number;
   vx: number;
@@ -233,12 +236,14 @@ export function createPlayer(
   color: string,
   map: PmsMap,
   weaponIndex = 2,
+  team: TeamId = 0,
 ): SimPlayer {
-  const spawn = randomizedSpawn(map);
+  const spawn = randomizedSpawn(map, team);
   return {
     id,
     name,
     color,
+    team,
     x: spawn.x,
     y: spawn.y,
     vx: 0,
@@ -281,8 +286,8 @@ export function createPlayer(
   };
 }
 
-export function respawnPlayer(player: SimPlayer, map: PmsMap): void {
-  const spawn = randomizedSpawn(map);
+export function respawnPlayer(player: SimPlayer, map: PmsMap, team = player.team ?? 0): void {
+  const spawn = randomizedSpawn(map, team);
   player.x = spawn.x;
   player.y = spawn.y;
   player.vx = 0;
@@ -1375,9 +1380,10 @@ export function damagePlayersFromProjectile(
   projectile: SimProjectile,
   players: Iterable<SimPlayer>,
   _map: PmsMap,
+  canDamage: (player: SimPlayer) => boolean = () => true,
 ): ProjectileHit | undefined {
   for (const player of players) {
-    if (player.id === projectile.ownerId || player.health <= 0) {
+    if (player.id === projectile.ownerId || player.health <= 0 || !canDamage(player)) {
       continue;
     }
     const distance = distancePointToSegment(
@@ -1545,8 +1551,8 @@ function chooseSpawn(map: PmsMap): Vec2 | undefined {
   return undefined;
 }
 
-function randomizedSpawn(map: PmsMap): Vec2 {
-  const spawn = chooseSpawn(map);
+function randomizedSpawn(map: PmsMap, team: TeamId = 0): Vec2 {
+  const spawn = chooseSpawnForTeam(map, team);
   if (!spawn) {
     return { x: 0, y: 0 };
   }
@@ -1554,6 +1560,14 @@ function randomizedSpawn(map: PmsMap): Vec2 {
     x: soldatSingle(spawn.x - 4 + Math.floor(Math.random() * 8)),
     y: soldatSingle(spawn.y - 4 + Math.floor(Math.random() * 4)),
   };
+}
+
+/** Mirrors Things.pas RandomizeStart: exact active team pool, then all active. */
+export function chooseSpawnForTeam(map: PmsMap, team: TeamId = 0) {
+  const active = map.spawnpoints.filter((spawn) => spawn.active);
+  const exact = active.filter((spawn) => spawn.team === team);
+  const pool = exact.length > 0 ? exact : active;
+  return pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : undefined;
 }
 
 type SoldatCollisionState = {

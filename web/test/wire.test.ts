@@ -36,6 +36,7 @@ describe("WebTransport wire protocol", () => {
       }),
     ).toBe("unreliable");
     expect(deliveryForClientMessage({ type: "respawn" })).toBe("reliable");
+    expect(deliveryForClientMessage({ type: "team", team: 1 })).toBe("reliable");
     expect(
       deliveryForClientMessage({ type: "hello", protocol: 1, name: "Tester" }),
     ).toBe("reliable");
@@ -47,6 +48,11 @@ describe("WebTransport wire protocol", () => {
         serverTime: 1,
         players: [],
         projectiles: [],
+        round: {
+          mode: "deathmatch",
+          modeLabel: "Deathmatch", round: 1, phase: "playing", ticksRemaining: 60,
+          scoreLimit: 30, teamScores: [0, 0, 0, 0, 0], objectives: [],
+        },
       }),
     ).toBe("unreliable");
     expect(deliveryForServerMessage({ type: "notice", message: "hello" })).toBe("reliable");

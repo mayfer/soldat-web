@@ -4,8 +4,9 @@ import type {
   SnapshotProjectile,
 } from "./protocol";
 import type { SoldatAnimationName } from "./sim";
+import { GAME_MODES, MODE_LABELS, type FlagKind, type FlagStatus, type RoundState } from "./gameModes";
 
-const MAGIC = new Uint8Array([0x53, 0x4e, 0x50, 0x05]); // "SNP" + codec version 5
+const MAGIC = new Uint8Array([0x53, 0x4e, 0x50, 0x06]); // "SNP" + codec version 6
 const MAX_ITEMS = 0xffff;
 const MAX_STRINGS = 0xffff;
 const SOLDAT_TICKS_PER_SECOND = 60;
@@ -29,6 +30,8 @@ const ANIMATIONS: SoldatAnimationName[] = [
 const ANIMATION_IDS = new Map(ANIMATIONS.map((animation, index) => [animation, index]));
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
+const FLAG_KINDS: FlagKind[] = ["alpha", "bravo", "yellow", "bow"];
+const FLAG_STATUSES: FlagStatus[] = ["base", "carried", "dropped"];
 
 export function isSnapshotDatagram(data: Uint8Array): boolean {
   return MAGIC.every((byte, index) => data[index] === byte);
@@ -59,6 +62,7 @@ export function encodeSnapshotDatagram(snapshot: ServerSnapshotMessage): Uint8Ar
     writer.u16(encoded.byteLength);
     writer.bytes(encoded);
   }
+  writeRound(writer, snapshot.round, stringIds);
   for (const player of snapshot.players) {
     writePlayer(writer, player, stringIds);
   }
@@ -84,6 +88,7 @@ export function decodeSnapshotDatagram(data: Uint8Array): ServerSnapshotMessage 
   for (let index = 0; index < stringCount; index += 1) {
     strings.push(textDecoder.decode(reader.bytes(reader.u16())));
   }
+  const round = readRound(reader, strings);
 
   const players = Array.from({ length: playerCount }, () => readPlayer(reader, strings));
   const projectiles = Array.from(
@@ -91,7 +96,7 @@ export function decodeSnapshotDatagram(data: Uint8Array): ServerSnapshotMessage 
     () => readProjectile(reader, strings),
   );
   reader.finish();
-  return { type: "snapshot", tick, serverTime, players, projectiles };
+  return { type: "snapshot", tick, serverTime, players, projectiles, round };
 }
 
 function snapshotStrings(snapshot: ServerSnapshotMessage): string[] {
@@ -107,7 +112,54 @@ function snapshotStrings(snapshot: ServerSnapshotMessage): string[] {
     strings.add(projectile.weaponName);
     strings.add(projectile.color);
   }
+  for (const objective of snapshot.round.objectives) {
+    if (objective.carrierId) strings.add(objective.carrierId);
+  }
   return [...strings];
+}
+
+function writeRound(writer: ByteWriter, round: RoundState, strings: Map<string, number>): void {
+  writer.u8(GAME_MODES.indexOf(round.mode));
+  writer.u16(round.round);
+  writer.u8(round.phase === "intermission" ? 1 : 0);
+  writer.u32(round.ticksRemaining);
+  writer.u16(round.scoreLimit);
+  for (const score of round.teamScores) writer.i32(score);
+  writer.u8(round.objectives.length);
+  for (const objective of round.objectives) {
+    writer.u8(FLAG_KINDS.indexOf(objective.kind));
+    writer.u8(objective.team);
+    writer.f32(objective.x); writer.f32(objective.y);
+    writer.f32(objective.baseX); writer.f32(objective.baseY);
+    writer.u8(FLAG_STATUSES.indexOf(objective.status));
+    writer.u16(objective.carrierId ? stringId(strings, objective.carrierId) : 0xffff);
+    writer.u16(objective.returnTicks);
+  }
+}
+
+function readRound(reader: ByteReader, strings: string[]): RoundState {
+  const mode = GAME_MODES[reader.u8()];
+  if (!mode) throw new Error("Unknown game mode in snapshot");
+  const round = reader.u16();
+  const phase = reader.u8() === 1 ? "intermission" : "playing";
+  const ticksRemaining = reader.u32();
+  const scoreLimit = reader.u16();
+  const teamScores = [reader.i32(), reader.i32(), reader.i32(), reader.i32(), reader.i32()] as RoundState["teamScores"];
+  const objectives: RoundState["objectives"] = [];
+  const count = reader.u8();
+  for (let index = 0; index < count; index += 1) {
+    const kind = FLAG_KINDS[reader.u8()];
+    const team = reader.u8() as RoundState["objectives"][number]["team"];
+    const x = reader.f32(); const y = reader.f32();
+    const baseX = reader.f32(); const baseY = reader.f32();
+    const status = FLAG_STATUSES[reader.u8()];
+    const carrierStringId = reader.u16();
+    const returnTicks = reader.u16();
+    if (!kind || !status) throw new Error("Unknown objective in snapshot");
+    objectives.push({ kind, team, x, y, baseX, baseY, status, returnTicks,
+      ...(carrierStringId === 0xffff ? {} : { carrierId: strings[carrierStringId] }) });
+  }
+  return { mode, modeLabel: MODE_LABELS[mode], round, phase, ticksRemaining, scoreLimit, teamScores, objectives };
 }
 
 function writePlayer(
@@ -118,6 +170,7 @@ function writePlayer(
   writer.u16(stringId(strings, player.id));
   writer.u16(stringId(strings, player.name));
   writer.u16(stringId(strings, player.color));
+  writer.u8(player.team);
   writer.f32(player.x);
   writer.f32(player.y);
   // SimPlayer exposes pixels/second, but native SpriteParts stores binary32
@@ -169,6 +222,7 @@ function readPlayer(reader: ByteReader, strings: string[]): SnapshotPlayer {
   const id = readString(reader, strings);
   const name = readString(reader, strings);
   const color = readString(reader, strings);
+  const team = reader.u8() as SnapshotPlayer["team"];
   const x = reader.f32();
   const y = reader.f32();
   const vx = reader.f32() * SOLDAT_TICKS_PER_SECOND;
@@ -207,6 +261,7 @@ function readPlayer(reader: ByteReader, strings: string[]): SnapshotPlayer {
     id,
     name,
     color,
+    team,
     x,
     y,
     vx,

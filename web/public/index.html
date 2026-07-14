@@ -9,6 +9,40 @@
   </head>
   <body>
     <canvas id="game"></canvas>
+    <main id="lobby" class="lobby" aria-labelledby="lobbyTitle">
+      <section class="lobby-card">
+        <header class="lobby-header">
+          <div><p class="eyebrow">MULTIPLAYER</p><h1 id="lobbyTitle">Soldat Web</h1></div>
+          <button id="refreshRooms" type="button">Refresh</button>
+        </header>
+        <div class="lobby-grid">
+          <section>
+            <h2>Available rooms</h2>
+            <div id="activeRooms" class="room-list"></div>
+            <h3 id="emptyRoomsTitle">Empty rooms</h3>
+            <div id="emptyRooms" class="room-list room-list-muted"></div>
+            <h3 id="privateRoomsTitle">Your private rooms</h3>
+            <div id="privateRooms" class="room-list"></div>
+          </section>
+          <form id="createRoomForm" class="create-room">
+            <h2>Create a room</h2>
+            <label><span>Name</span><input id="roomName" maxlength="40" value="Soldat Room" required /></label>
+            <label><span>Visibility</span><select id="roomVisibility"><option value="public">Public</option><option value="private">Private</option></select></label>
+            <label><span>Game mode</span><select id="roomMode"></select></label>
+            <label class="check"><input id="shuffleModes" type="checkbox" /><span>Shuffle all modes after each round</span></label>
+            <label><span>Map</span><select id="roomMap"></select></label>
+            <label class="check"><input id="rotateMaps" type="checkbox" /><span>Rotate through maps after each round</span></label>
+            <div class="compact-fields">
+              <label><span>Score limit</span><input id="roomScoreLimit" type="number" min="1" max="500" value="30" /></label>
+              <label><span>Minutes</span><input id="roomTimeLimit" type="number" min="1" max="60" value="10" /></label>
+              <label><span>Players</span><input id="roomMaxPlayers" type="number" min="2" max="32" value="16" /></label>
+            </div>
+            <button class="primary" type="submit">Create and join</button>
+            <p id="lobbyError" class="lobby-error" role="alert"></p>
+          </form>
+        </div>
+      </section>
+    </main>
     <aside
       id="configPanel"
       class="config-panel"
@@ -31,6 +65,10 @@
           <select id="weaponSelect"></select>
         </label>
         <label>
+          <span>Team</span>
+          <select id="teamSelect"><option value="1">Alpha</option><option value="2">Bravo</option><option value="3">Charlie</option><option value="4">Delta</option></select>
+        </label>
+        <label>
           <span>Player name</span>
           <input id="nameInput" maxlength="22" />
         </label>
@@ -38,9 +76,12 @@
       <dl class="connection-status">
         <div><dt>Transport</dt><dd id="transport">offline</dd></div>
         <div><dt>Players</dt><dd id="players">0</dd></div>
+        <div><dt>Mode</dt><dd id="gameMode">--</dd></div>
+        <div><dt>Round</dt><dd id="roundStatus">--</dd></div>
         <div><dt>Performance</dt><dd><span id="fps">--</span> fps · <span id="frameMs">-- ms</span></dd></div>
       </dl>
       <p class="config-hint">Press Escape to return to the game.</p>
+      <button id="leaveRoom" type="button">Leave room</button>
     </aside>
     <script type="module" src="/client.js"></script>
   </body>

@@ -36,6 +36,24 @@ import {
 } from "../shared/weapons";
 import { BASE_ROOT, DEFAULT_MAP, loadMap, normalizeMapName } from "./maps";
 import { loadGostekAnimations } from "./gostekAnimations";
+import {
+  DEFAULT_ROOM_CONFIG,
+  MODE_LABELS,
+  TEAM_ALPHA,
+  TEAM_BRAVO,
+  TEAM_NONE,
+  chooseNext,
+  chooseShuffled,
+  defaultScoreLimit,
+  inferredMapModes,
+  isTeamMode,
+  type GameMode,
+  type ObjectiveState,
+  type RoomConfig,
+  type RoomSummary,
+  type RoundState,
+  type TeamId,
+} from "../shared/gameModes";
 
 export type RoomConnection = {
   id: string;
@@ -56,8 +74,22 @@ const TICK_SECONDS = 1 / 60;
 const MAX_CLOCK_CATCHUP_SECONDS = 0.25;
 const CLIENT_MESSAGE_LIMIT_BYTES = 4096;
 const CLIENT_STOP_MOVE_TICKS = 90;
+const FLAG_TIMEOUT_TICKS = 25 * 60;
+const BASE_RADIUS = 75;
+const TOUCHDOWN_RADIUS = 28;
+const OBJECTIVE_TOUCH_RADIUS = 24;
+const INTERMISSION_TICKS = 5 * 60;
+
+export type GameRoomOptions = {
+  id?: string;
+  config?: RoomConfig;
+  permanent?: boolean;
+};
 
 export class GameRoom {
+  readonly id: string;
+  readonly config: RoomConfig;
+  readonly permanent: boolean;
   private mapName = DEFAULT_MAP;
   private map: PmsMap;
   private readonly weapons: WeaponDefinition[];
@@ -68,7 +100,6 @@ export class GameRoom {
   private readonly helloReceived = new Set<string>();
   private readonly lastInputTick = new Map<string, number>();
   private readonly lastFiredClientId = new Map<string, number>();
-  private hostId: string | undefined;
   private tick = 0;
   private nextEventId = 1;
   private nextProjectileId = 1;
@@ -76,24 +107,60 @@ export class GameRoom {
   private clockAccumulator = 0;
   private lastClockAt = 0;
   private timer: Timer | undefined;
+  private mode: GameMode;
+  private roundNumber = 1;
+  private roundTicksRemaining: number;
+  private intermissionTicks = 0;
+  private teamScores: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+  private objectives: ObjectiveState[] = [];
+  private readonly multiKill = new Map<string, { count: number; expiresAt: number }>();
+  private readonly ramboWeapons = new Map<string, number>();
 
   private constructor(
     map: PmsMap,
     weapons: WeaponDefinition[],
     gostekAnimations: GostekAnimationLibrary,
+    options: GameRoomOptions,
   ) {
+    this.id = options.id ?? "general";
+    this.config = options.config ?? { ...DEFAULT_ROOM_CONFIG, maps: [DEFAULT_MAP] };
+    this.permanent = options.permanent ?? false;
     this.map = map;
     this.weapons = weapons;
     this.gostekAnimations = gostekAnimations;
+    this.mode = this.config.modes[0] ?? "deathmatch";
+    this.roundTicksRemaining = this.config.timeLimitMinutes * 60 * 60;
+    this.resetObjectives();
   }
 
-  static async create(): Promise<GameRoom> {
+  static async create(options: GameRoomOptions = {}): Promise<GameRoom> {
+    const mapName = options.config?.maps[0] ?? DEFAULT_MAP;
     const [map, weapons, gostekAnimations] = await Promise.all([
-      loadMap(DEFAULT_MAP),
+      loadMap(mapName),
       loadWeapons(),
       loadGostekAnimations(),
     ]);
-    return new GameRoom(map, weapons, gostekAnimations);
+    const room = new GameRoom(map, weapons, gostekAnimations, options);
+    room.mapName = mapName;
+    room.resetObjectives();
+    return room;
+  }
+
+  get playerCount(): number { return this.players.size; }
+
+  summary(): RoomSummary {
+    return {
+      id: this.id,
+      name: this.config.name,
+      visibility: this.config.visibility,
+      playerCount: this.playerCount,
+      maxPlayers: this.config.maxPlayers,
+      mode: this.mode,
+      modeLabel: MODE_LABELS[this.mode],
+      map: this.mapName,
+      permanent: this.permanent,
+      empty: this.playerCount === 0,
+    };
   }
 
   getWeaponDefinitions(): WeaponDefinition[] {
@@ -110,21 +177,22 @@ export class GameRoom {
     this.timer = setInterval(() => this.pumpClock(performance.now()), 4);
   }
 
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
   addConnection(connection: RoomConnection): void {
     this.connections.set(connection.id, connection);
   }
 
   removeConnection(id: string): void {
+    this.dropObjectiveForPlayer(id);
     this.connections.delete(id);
     this.players.delete(id);
     this.helloReceived.delete(id);
     this.lastInputTick.delete(id);
     this.lastFiredClientId.delete(id);
-    if (this.hostId === id) {
-      this.hostId = [...this.connections.keys()].find((candidate) =>
-        this.helloReceived.has(candidate),
-      );
-    }
   }
 
   handleRawMessage(id: string, raw: string | Uint8Array): void {
@@ -167,12 +235,14 @@ export class GameRoom {
         let player = this.players.get(id);
         const isFirstHello = !player;
         if (!player) {
+          const team = this.assignTeam();
           player = createPlayer(
             id,
             `Player ${this.players.size + 1}`,
-            COLORS[this.players.size % COLORS.length],
+            colorForTeam(team, COLORS[this.players.size % COLORS.length]),
             this.map,
             DEFAULT_WEAPON_INDEX,
+            team,
           );
           // Air-jet recharge is phased by the global MainTickCounter.
           player.simulationTick = this.tick;
@@ -182,17 +252,12 @@ export class GameRoom {
           this.lastFiredClientId.set(id, 0);
         }
         this.helloReceived.add(id);
-        this.hostId ??= id;
         if (typeof message.name === "string" && message.name.trim()) {
           player.name = message.name.trim().slice(0, 22);
         }
-        const requestedMap = await normalizeMapName(message.map);
-        if (requestedMap !== this.mapName) {
-          if (id === this.hostId) {
-            await this.changeMap(requestedMap);
-          } else {
-            this.send(id, { type: "notice", message: "Only the room host can change maps" });
-          }
+        const requestedMap = message.map === undefined ? this.mapName : await normalizeMapName(message.map);
+        if (message.map !== undefined && requestedMap !== this.mapName) {
+          this.send(id, { type: "notice", message: "This room's map is controlled by its round policy" });
         }
         if (isFirstHello) {
           const connection = this.connections.get(id);
@@ -206,6 +271,7 @@ export class GameRoom {
             map: this.mapName,
             tick: this.tick,
             transport: connection.transport,
+            roomId: this.id,
           });
           this.send(id, {
             type: "mapChanged",
@@ -253,6 +319,23 @@ export class GameRoom {
         // bypass the six-second death phase or act as a suicide command.
         break;
       }
+      case "team": {
+        const player = this.players.get(id);
+        if (!player || !isTeamMode(this.mode)) break;
+        const allowed = this.mode === "teammatch"
+          ? message.team >= 1 && message.team <= 4
+          : message.team === TEAM_ALPHA || message.team === TEAM_BRAVO;
+        if (!allowed) {
+          this.send(id, { type: "notice", message: "That team is not available in this mode" });
+          break;
+        }
+        this.dropObjectiveForPlayer(id);
+        player.team = message.team;
+        player.color = colorForTeam(message.team, player.color);
+        respawnPlayer(player, this.map, message.team);
+        initializePlayerGostekSkeleton(player, this.gostekAnimations);
+        break;
+      }
     }
   }
 
@@ -269,6 +352,251 @@ export class GameRoom {
       map: this.mapName,
       bounds: this.map.bounds,
     });
+    this.resetObjectives();
+  }
+
+  private assignTeam(): TeamId {
+    if (!isTeamMode(this.mode)) return TEAM_NONE;
+    if (this.mode === "teammatch") {
+      const counts = [0, 0, 0, 0, 0];
+      for (const player of this.players.values()) counts[player.team ?? TEAM_NONE] += 1;
+      let selected: TeamId = TEAM_ALPHA;
+      for (const team of [1, 2, 3, 4] as TeamId[]) if (counts[team] < counts[selected]) selected = team;
+      return selected;
+    }
+    let alpha = 0;
+    let bravo = 0;
+    for (const player of this.players.values()) {
+      if (player.team === TEAM_ALPHA) alpha += 1;
+      if (player.team === TEAM_BRAVO) bravo += 1;
+    }
+    return alpha <= bravo ? TEAM_ALPHA : TEAM_BRAVO;
+  }
+
+  private roundState(): RoundState {
+    return {
+      mode: this.mode,
+      modeLabel: MODE_LABELS[this.mode],
+      round: this.roundNumber,
+      phase: this.intermissionTicks > 0 ? "intermission" : "playing",
+      ticksRemaining: this.intermissionTicks > 0 ? this.intermissionTicks : this.roundTicksRemaining,
+      scoreLimit: this.config.scoreLimit || defaultScoreLimit(this.mode),
+      teamScores: [...this.teamScores],
+      objectives: this.objectives.map((objective) => ({ ...objective })),
+    };
+  }
+
+  private resetObjectives(): void {
+    const objective = (kind: ObjectiveState["kind"], team: TeamId, spawnTeam: number): ObjectiveState => {
+      const spawn = this.map.spawnpoints.find((candidate) => candidate.active && candidate.team === spawnTeam);
+      const x = spawn?.x ?? (this.map.bounds.minX + this.map.bounds.maxX) / 2;
+      const y = spawn?.y ?? (this.map.bounds.minY + this.map.bounds.maxY) / 2;
+      return { kind, team, x, y, baseX: x, baseY: y, status: "base", returnTicks: FLAG_TIMEOUT_TICKS };
+    };
+    switch (this.mode) {
+      case "ctf":
+        this.objectives = [objective("alpha", TEAM_ALPHA, 5), objective("bravo", TEAM_BRAVO, 6)];
+        break;
+      case "infiltration":
+        this.objectives = [objective("alpha", TEAM_ALPHA, 5), objective("bravo", TEAM_BRAVO, 6)];
+        break;
+      case "pointmatch":
+      case "htf":
+        this.objectives = [objective("yellow", TEAM_NONE, 14)];
+        break;
+      case "rambomatch":
+        this.objectives = [objective("bow", TEAM_NONE, 15)];
+        break;
+      default:
+        this.objectives = [];
+    }
+  }
+
+  private stepRoundAndObjectives(): void {
+    if (this.intermissionTicks > 0) {
+      this.intermissionTicks -= 1;
+      if (this.intermissionTicks === 0) void this.startNextRound();
+      return;
+    }
+    this.roundTicksRemaining = Math.max(0, this.roundTicksRemaining - 1);
+    for (const objective of this.objectives) {
+      if (objective.status === "carried") {
+        const carrier = objective.carrierId ? this.players.get(objective.carrierId) : undefined;
+        if (!carrier || carrier.health <= 0) {
+          if (objective.carrierId) this.dropObjectiveForPlayer(objective.carrierId);
+        } else {
+          objective.x = carrier.x;
+          objective.y = carrier.y - 18;
+          if (this.mode === "ctf" || this.mode === "infiltration") {
+            const own = this.objectives.find((item) => item.team === carrier.team);
+            if (own?.status === "base" && Math.hypot(carrier.x - own.baseX, carrier.y - own.baseY) < TOUCHDOWN_RADIUS) {
+              this.captureObjective(carrier, objective);
+            }
+          }
+        }
+      } else if (objective.status === "dropped") {
+        objective.returnTicks -= 1;
+        if (objective.returnTicks <= 0) this.returnObjective(objective);
+      }
+    }
+
+    for (const player of this.players.values()) {
+      if (player.health <= 0) continue;
+      for (const objective of this.objectives) this.tryTouchObjective(player, objective);
+    }
+
+    if (this.mode === "htf" && this.tick % (5 * 60) === 0) {
+      const carrier = this.objectives[0]?.carrierId;
+      const team = carrier ? this.players.get(carrier)?.team : undefined;
+      if (team === TEAM_ALPHA || team === TEAM_BRAVO) this.teamScores[team] += 1;
+    }
+    if (this.mode === "infiltration" && this.tick % (5 * 60) === 0) {
+      const objective = this.objectives.find((item) => item.kind === "bravo");
+      const hasAlpha = [...this.players.values()].some((player) => player.team === TEAM_ALPHA);
+      const hasBravo = [...this.players.values()].some((player) => player.team === TEAM_BRAVO);
+      if (objective?.status === "base" && hasAlpha && hasBravo) this.teamScores[TEAM_BRAVO] += 1;
+    }
+
+    const scoreLimit = this.config.scoreLimit || defaultScoreLimit(this.mode);
+    const reachedLimit = isTeamMode(this.mode)
+      ? Math.max(...this.teamScores) >= scoreLimit
+      : [...this.players.values()].some((player) => player.kills >= scoreLimit);
+    if (this.roundTicksRemaining === 0 || reachedLimit) this.intermissionTicks = INTERMISSION_TICKS;
+  }
+
+  private tryTouchObjective(player: SimPlayer, objective: ObjectiveState): void {
+    if (objective.status === "carried") return;
+    if (Math.hypot(player.x - objective.x, player.y - objective.y) > OBJECTIVE_TOUCH_RADIUS) return;
+
+    if (this.mode === "ctf") {
+      if (objective.team === player.team) {
+        if (objective.status === "dropped") this.returnObjective(objective);
+        return;
+      }
+      this.carryObjective(player, objective);
+      return;
+    }
+    if (this.mode === "infiltration") {
+      if (objective.kind === "alpha") return;
+      if (player.team === TEAM_BRAVO) {
+        if (objective.status === "dropped") this.returnObjective(objective);
+      } else if (player.team === TEAM_ALPHA) {
+        this.carryObjective(player, objective);
+      }
+      return;
+    }
+    this.carryObjective(player, objective);
+  }
+
+  private carryObjective(player: SimPlayer, objective: ObjectiveState): void {
+    if (this.objectives.some((item) => item.carrierId === player.id)) return;
+    objective.status = "carried";
+    objective.carrierId = player.id;
+    objective.returnTicks = FLAG_TIMEOUT_TICKS;
+    if (objective.kind === "bow") {
+      this.ramboWeapons.set(player.id, player.weaponIndex);
+      const bow = this.weapons.find((weapon) => weapon.name === "Rambo Bow");
+      if (bow) player.weaponIndex = bow.index;
+    }
+    this.broadcast({ type: "notice", message: `${player.name} took the ${objective.kind === "yellow" ? "Yellow Flag" : objective.kind === "bow" ? "Rambo Bow" : `${objective.kind} flag`}` });
+
+    if (this.mode === "ctf" || this.mode === "infiltration") {
+      const own = this.objectives.find((item) => item.team === player.team);
+      if (own?.status === "base" && Math.hypot(player.x - own.baseX, player.y - own.baseY) <= BASE_RADIUS) {
+        this.captureObjective(player, objective);
+      }
+    }
+  }
+
+  private captureObjective(player: SimPlayer, objective: ObjectiveState): void {
+    if (this.mode === "ctf") this.teamScores[player.team ?? TEAM_NONE] += 1;
+    if (this.mode === "infiltration" && player.team === TEAM_ALPHA) this.teamScores[TEAM_ALPHA] += 30;
+    this.returnObjective(objective);
+    this.broadcast({ type: "notice", message: `${player.name} scores for ${player.team === TEAM_ALPHA ? "Alpha" : "Bravo"}!` });
+  }
+
+  private dropObjectiveForPlayer(playerId: string): void {
+    const player = this.players.get(playerId);
+    for (const objective of this.objectives) {
+      if (objective.carrierId !== playerId) continue;
+      if (objective.kind === "bow" && player) {
+        player.weaponIndex = this.ramboWeapons.get(playerId) ?? DEFAULT_WEAPON_INDEX;
+        this.ramboWeapons.delete(playerId);
+      }
+      objective.status = "dropped";
+      objective.carrierId = undefined;
+      objective.returnTicks = FLAG_TIMEOUT_TICKS;
+      if (player) {
+        objective.x = player.x;
+        objective.y = player.y;
+      }
+    }
+  }
+
+  private returnObjective(objective: ObjectiveState): void {
+    objective.status = "base";
+    objective.carrierId = undefined;
+    objective.returnTicks = FLAG_TIMEOUT_TICKS;
+    objective.x = objective.baseX;
+    objective.y = objective.baseY;
+  }
+
+  private scoreKill(killer: SimPlayer, victim: SimPlayer | undefined): void {
+    if (victim && isTeamMode(this.mode) && victim.team === killer.team) return;
+    switch (this.mode) {
+      case "pointmatch":
+        {
+          const previous = this.multiKill.get(killer.id);
+          const count = previous && previous.expiresAt >= this.tick ? previous.count + 1 : 1;
+          this.multiKill.set(killer.id, { count, expiresAt: this.tick + 180 });
+          const multiplier = count <= 1 ? 1 : count === 2 ? 2 : count === 3 ? 4 : count === 4 ? 8 : count === 5 ? 16 : 32;
+          const flagMultiplier = this.objectives.some((objective) => objective.carrierId === killer.id) ? 2 : 1;
+          killer.kills += multiplier * flagMultiplier;
+        }
+        break;
+      case "teammatch":
+        killer.kills += 1;
+        if (killer.team) this.teamScores[killer.team] += 1;
+        break;
+      case "rambomatch": {
+        const rambo = this.objectives[0]?.carrierId;
+        if (rambo === killer.id || rambo === victim?.id) killer.kills += 1;
+        else if (killer.kills > 0 && rambo) killer.kills -= 1;
+        break;
+      }
+      default:
+        killer.kills += 1;
+    }
+  }
+
+  private async startNextRound(): Promise<void> {
+    this.roundNumber += 1;
+    const nextMode = this.config.modePolicy === "shuffle"
+      ? chooseShuffled(this.config.modes, this.mode)
+      : this.config.modes[0];
+    const compatibleMaps = this.config.maps.filter((map) => inferredMapModes(map).includes(nextMode));
+    const nextMap = this.config.mapPolicy === "rotate"
+      ? chooseNext(compatibleMaps.length ? compatibleMaps : this.config.maps, this.mapName)
+      : this.config.maps[0];
+    this.mode = nextMode;
+    this.teamScores = [0, 0, 0, 0, 0];
+    this.roundTicksRemaining = this.config.timeLimitMinutes * 60 * 60;
+    for (const player of this.players.values()) player.team = TEAM_NONE;
+    for (const player of this.players.values()) {
+      player.kills = 0;
+      player.deaths = 0;
+      player.team = this.assignTeam();
+      player.color = colorForTeam(player.team, player.color);
+    }
+    if (nextMap && nextMap !== this.mapName) await this.changeMap(nextMap);
+    else {
+      this.projectiles.clear();
+      this.resetObjectives();
+      for (const player of this.players.values()) {
+        respawnPlayer(player, this.map);
+        initializePlayerGostekSkeleton(player, this.gostekAnimations);
+      }
+    }
   }
 
   private pumpClock(now: number): void {
@@ -395,14 +723,22 @@ export class GameRoom {
       player.wasFiring = controlsEnabled && player.input.fire;
     }
 
+    this.stepRoundAndObjectives();
+
     for (const projectile of [...this.projectiles.values()]) {
       const alive = stepProjectile(projectile, this.map, dt);
-      const hit = damagePlayersFromProjectile(projectile, this.players.values(), this.map);
+      const owner = this.players.get(projectile.ownerId);
+      const hit = damagePlayersFromProjectile(
+        projectile,
+        this.players.values(),
+        this.map,
+        (target) => !owner || !isTeamMode(this.mode) || owner.team !== target.team,
+      );
       if (!alive || hit) {
         if (hit) {
-          const owner = this.players.get(projectile.ownerId);
           if (owner && hit.killed) {
-            owner.kills += 1;
+            this.dropObjectiveForPlayer(hit.playerId);
+            this.scoreKill(owner, this.players.get(hit.playerId));
           }
           this.broadcastEvent({
             kind: hit.killed ? "death" : "hit",
@@ -444,6 +780,7 @@ export class GameRoom {
       serverTime: Date.now(),
       players: [...this.players.values()].map(snapshotPlayer),
       projectiles: [...this.projectiles.values()].map(snapshotProjectile),
+      round: this.roundState(),
     };
   }
 
@@ -503,6 +840,7 @@ function snapshotPlayer(player: SimPlayer): SnapshotPlayer {
     id: player.id,
     name: player.name,
     color: player.color,
+    team: player.team ?? TEAM_NONE,
     x: player.x,
     y: player.y,
     vx: player.vx,
@@ -578,4 +916,8 @@ async function loadWeapons(): Promise<WeaponDefinition[]> {
 
 function weaponSwitchSound(previous: number, next: number): string {
   return previous === next ? "menuclick.wav" : "changeweapon.wav";
+}
+
+function colorForTeam(team: TeamId, fallback: string): string {
+  return team === 1 ? "#d9534f" : team === 2 ? "#3aa2ff" : team === 3 ? "#f5b942" : team === 4 ? "#7ac943" : fallback;
 }

@@ -1,0 +1,46 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { PROTOCOL_VERSION, type ServerMessage } from "../src/shared/protocol";
+import { RoomRegistry } from "../src/server/roomRegistry";
+
+let registry: RoomRegistry | undefined;
+afterEach(() => registry?.stop());
+
+describe("room registry", () => {
+  test("always exposes General Admission and deprioritizes empty user rooms", async () => {
+    registry = await RoomRegistry.create();
+    await registry.createRoom({ name: "Empty One", modes: ["deathmatch"], maps: ["Arena.pms"] });
+    const rooms = registry.publicRooms();
+    expect(rooms.find((room) => room.id === "general")?.permanent).toBe(true);
+    expect(rooms.at(-1)?.name).toBe("Empty One");
+  });
+
+  test("reveals private rooms only with a remembered credential and routes its hello", async () => {
+    registry = await RoomRegistry.create();
+    const created = await registry.createRoom({
+      name: "Secret CTF", visibility: "private", modes: ["ctf"], maps: ["ctf_B2b.pms"],
+    });
+    expect(created.token).toBeDefined();
+    expect(registry.publicRooms().some((room) => room.id === created.room.id)).toBe(false);
+    expect(registry.rememberedRooms([{ id: created.room.id, token: "wrong" }])).toEqual([]);
+    expect(registry.rememberedRooms([{ id: created.room.id, token: created.token! }])).toHaveLength(1);
+
+    const messages: ServerMessage[] = [];
+    registry.addConnection({
+      id: "private-player", transport: "websocket",
+      sendReliable: (json) => messages.push(JSON.parse(json)), sendUnreliable: () => undefined,
+    });
+    registry.handleParsedMessage("private-player", {
+      type: "hello", protocol: PROTOCOL_VERSION, roomId: created.room.id, roomToken: created.token,
+    });
+    await waitFor(() => messages.some((message) => message.type === "welcome"));
+    expect(messages.find((message) => message.type === "welcome")).toMatchObject({ roomId: created.room.id });
+  });
+});
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  const deadline = performance.now() + 1_000;
+  while (!predicate()) {
+    if (performance.now() > deadline) throw new Error("Timed out");
+    await Bun.sleep(1);
+  }
+}

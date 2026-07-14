@@ -65,8 +65,9 @@ Useful narrower checks are `bun run test` and `bun run typecheck`.
 - Bun owns rooms, validates inputs, and advances the authoritative world at
   exact 60 Hz ticks.
 - The native `@fails-components/webtransport` HTTP/3 listener connects each
-  WebTransport session directly to that room; there is no WebSocket proxy in
-  the primary path.
+  WebTransport session to the room registry; the versioned hello then routes
+  it directly to the selected authoritative room. There is no WebSocket proxy
+  in the primary path.
 - Hello/welcome, maps, notices, gameplay events, and respawn use a
   length-prefixed reliable bidirectional stream.
 - Current input and snapshots use QUIC datagrams because a newer state replaces
@@ -84,6 +85,14 @@ Useful narrower checks are `bun run test` and `bun run typecheck`.
 - Retained Gostek weapon anchors travel in snapshots, so held weapons, the
   source `Skeleton.Pos[15]` bullet origin, and local fire prediction keep the
   same pre-`DoAnimation` phase across reconciliation.
+- The lobby exposes public rooms, locally remembered private rooms, and a
+  permanent General Admission room. Empty public rooms remain joinable but are
+  grouped below active/default rooms. Room creation supports fixed or shuffled
+  game modes and fixed or rotating maps.
+- All seven classic game styles are present: Deathmatch, Pointmatch,
+  Teammatch, Capture the Flag, Rambomatch, Infiltration, and Hold the Flag.
+  Team/objective state travels in the compact snapshot codec, including flag
+  carry/drop/return/capture state and round scores.
 
 ## Parity status
 
@@ -96,11 +105,12 @@ between-tick player rendering, primary held-weapon pivots, and the standard
 native Fire-origin/creation-tick/render-lead path.
 
 This is not yet the complete Soldat engine. The audit deliberately calls out
-remaining work instead of hiding it behind plausible approximations: all
-collision/game-mode branches, vertex-exact textured terrain, the full 134-entry
+remaining work instead of hiding it behind plausible approximations: remaining
+collision branches, vertex-exact textured terrain, the full 134-entry
 Gostek equipment/overlay table and corpse constraints, TSpark styles/weather,
-the complete weapon/bullet model, original menus/HUD behavior, and the native
-audio registry. Add golden traces or frames when porting each of those systems.
+the complete weapon/bullet model, original chat/scoreboard/minimap behavior,
+exact flag-object animation, and the native audio registry. Add golden traces
+or frames when porting each of those systems.
 
 See `THIRD_PARTY_NOTICES.md` for OpenSoldat's MIT notice, base-content
 attribution, and the unofficial-project disclaimer.

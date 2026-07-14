@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { PROTOCOL_VERSION, type ServerMessage } from "../src/shared/protocol";
 import { createEmptyInput } from "../src/shared/sim";
+import type { SimPlayer } from "../src/shared/sim";
+import type { ObjectiveState, RoomConfig } from "../src/shared/gameModes";
 import { GameRoom, type RoomConnection } from "../src/server/room";
 
 describe("authoritative room handshake", () => {
@@ -61,6 +63,58 @@ describe("authoritative room handshake", () => {
 
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatchObject({ type: "notice" });
+  });
+});
+
+describe("capture the flag lifecycle", () => {
+  test("auto-balances teams, carries, drops, returns, and captures the enemy flag", async () => {
+    const config: RoomConfig = {
+      name: "CTF Test", visibility: "public", modePolicy: "fixed", modes: ["ctf"],
+      mapPolicy: "fixed", maps: ["ctf_B2b.pms"], scoreLimit: 5,
+      timeLimitMinutes: 10, maxPlayers: 16,
+    };
+    const room = await GameRoom.create({ id: "ctf-test", config });
+    for (const id of ["alpha-player", "bravo-player"]) {
+      room.addConnection({
+        id, transport: "websocket", sendReliable: () => undefined, sendUnreliable: () => undefined,
+      });
+      room.handleParsedMessage(id, { type: "hello", protocol: PROTOCOL_VERSION });
+    }
+    const debug = room as unknown as {
+      players: Map<string, SimPlayer>;
+      objectives: ObjectiveState[];
+      teamScores: [number, number, number, number, number];
+      stepRoundAndObjectives(): void;
+      dropObjectiveForPlayer(id: string): void;
+    };
+    await waitFor(() => debug.players.size === 2);
+    const alpha = debug.players.get("alpha-player")!;
+    const bravo = debug.players.get("bravo-player")!;
+    expect([alpha.team, bravo.team]).toEqual([1, 2]);
+    const alphaFlag = debug.objectives.find((objective) => objective.kind === "alpha")!;
+    const bravoFlag = debug.objectives.find((objective) => objective.kind === "bravo")!;
+
+    alpha.x = bravoFlag.x;
+    alpha.y = bravoFlag.y;
+    debug.stepRoundAndObjectives();
+    expect(bravoFlag).toMatchObject({ status: "carried", carrierId: alpha.id });
+
+    debug.dropObjectiveForPlayer(alpha.id);
+    expect(bravoFlag).toMatchObject({ status: "dropped", returnTicks: 1_500 });
+    alpha.x = alphaFlag.baseX;
+    alpha.y = alphaFlag.baseY;
+    bravoFlag.returnTicks = 1;
+    debug.stepRoundAndObjectives();
+    expect(bravoFlag).toMatchObject({ status: "base", x: bravoFlag.baseX, y: bravoFlag.baseY });
+
+    alpha.x = bravoFlag.x;
+    alpha.y = bravoFlag.y;
+    debug.stepRoundAndObjectives();
+    alpha.x = alphaFlag.baseX;
+    alpha.y = alphaFlag.baseY;
+    debug.stepRoundAndObjectives();
+    expect(debug.teamScores[1]).toBe(1);
+    expect(bravoFlag.status).toBe("base");
   });
 });
 

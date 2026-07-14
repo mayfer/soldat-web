@@ -12,6 +12,7 @@ describe("client packet validation", () => {
       input: createEmptyInput(),
     });
     expect(parseClientMessage({ type: "respawn" })).toEqual({ type: "respawn" });
+    expect(parseClientMessage({ type: "team", team: 2 })).toEqual({ type: "team", team: 2 });
   });
 
   test("rejects malformed and non-finite input instead of trusting JSON shapes", () => {
@@ -21,6 +22,7 @@ describe("client packet validation", () => {
       [],
       { type: "unknown" },
       { type: "hello", protocol: 1.5 },
+      { type: "team", team: 5 },
       { type: "input", input: { ...valid, right: 1 } },
       { type: "input", input: { ...valid, seq: -1 } },
       { type: "input", input: { ...valid, aimX: Number.NaN } },

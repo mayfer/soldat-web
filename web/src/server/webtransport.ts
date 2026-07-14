@@ -1,4 +1,4 @@
-import type { GameRoom } from "./room";
+import type { RoomConnection } from "./room";
 import type { ClientMessage } from "../shared/protocol";
 import type { WebTransportConfigResponse } from "../shared/protocol";
 import { encodeSnapshotDatagram } from "../shared/snapshotCodec";
@@ -24,8 +24,15 @@ type WebTransportOptions = {
   maxConnections?: number;
 };
 
+export type RoomEndpoint = {
+  addConnection(connection: RoomConnection): void;
+  removeConnection(id: string): void;
+  handleRawMessage(id: string, raw: string | Uint8Array): void;
+  handleParsedMessage(id: string, parsed: unknown): void;
+};
+
 export async function maybeStartWebTransport(
-  room: GameRoom,
+  room: RoomEndpoint,
   options: WebTransportOptions,
 ): Promise<WebTransportConfigResponse> {
   if (!options.certFile || !options.keyFile) {
@@ -150,7 +157,7 @@ function webTransportConfig(
 
 async function consumeSessions(
   stream: ReadableStream<any>,
-  room: GameRoom,
+  room: RoomEndpoint,
   maxConnections: number,
 ): Promise<void> {
   const reader = stream.getReader();
@@ -182,7 +189,7 @@ async function consumeSessions(
   }
 }
 
-async function handleSession(session: any, room: GameRoom): Promise<void> {
+async function handleSession(session: any, room: RoomEndpoint): Promise<void> {
   const id = crypto.randomUUID();
   const encoder = new TextEncoder();
   try {
@@ -390,7 +397,7 @@ async function handleSession(session: any, room: GameRoom): Promise<void> {
 async function consumeReliableMessages(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   id: string,
-  room: GameRoom,
+  room: RoomEndpoint,
 ): Promise<void> {
   const decoder = new ReliableMessageDecoder<ClientMessage>(MAX_CLIENT_RELIABLE_FRAME_BYTES);
   for (;;) {
@@ -407,7 +414,7 @@ async function consumeReliableMessages(
 async function consumeDatagrams(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   id: string,
-  room: GameRoom,
+  room: RoomEndpoint,
 ): Promise<void> {
   for (;;) {
     const { value, done } = await reader.read();

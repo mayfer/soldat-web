@@ -78,6 +78,16 @@ function fixtureSnapshot(playerCount: number, projectileCount: number): ServerSn
     serverTime: 1_750_000_000_000,
     players,
     projectiles,
+    round: {
+      mode: "ctf",
+      modeLabel: "Capture the Flag",
+      round: 2,
+      phase: "playing",
+      ticksRemaining: 12_000,
+      scoreLimit: 5,
+      teamScores: [0, 2, 1, 0, 0],
+      objectives: [],
+    },
   };
 }
 
@@ -86,6 +96,7 @@ function fixturePlayer(index: number): SnapshotPlayer {
     id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
     name: `Player ${index + 1}`,
     color: ["#d9534f", "#3aa2ff", "#7ac943", "#f5b942"][index % 4],
+    team: index % 2 === 0 ? 1 : 2,
     x: 100.25 + index,
     y: -40.5 + index,
     // Web velocity is a unit conversion of native binary32 tick velocity.

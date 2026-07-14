@@ -52,8 +52,12 @@ import type {
   SnapshotProjectile,
   WebTransportConfigResponse,
   WeaponListResponse,
+  RoomCreateResponse,
+  RoomListResponse,
+  RememberedRoomCredential,
 } from "../src/shared/protocol";
 import { PROTOCOL_VERSION } from "../src/shared/protocol";
+import { GAME_MODES, MODE_LABELS, defaultScoreLimit, inferredMapModes, type GameMode, type RoomSummary, type RoundState } from "../src/shared/gameModes";
 import {
   decodeSnapshotDatagram,
   isSnapshotDatagram,
@@ -166,11 +170,31 @@ const configPanelElement = document.querySelector<HTMLElement>("#configPanel");
 const configCloseElement = document.querySelector<HTMLButtonElement>("#configClose");
 const mapSelectElement = document.querySelector<HTMLSelectElement>("#mapSelect");
 const weaponSelectElement = document.querySelector<HTMLSelectElement>("#weaponSelect");
+const teamSelectElement = document.querySelector<HTMLSelectElement>("#teamSelect");
 const nameInputElement = document.querySelector<HTMLInputElement>("#nameInput");
 const transportLabelElement = document.querySelector<HTMLElement>("#transport");
 const playersLabelElement = document.querySelector<HTMLElement>("#players");
 const fpsLabelElement = document.querySelector<HTMLElement>("#fps");
 const frameMsLabelElement = document.querySelector<HTMLElement>("#frameMs");
+const lobbyElement = document.querySelector<HTMLElement>("#lobby");
+const activeRoomsElement = document.querySelector<HTMLElement>("#activeRooms");
+const emptyRoomsElement = document.querySelector<HTMLElement>("#emptyRooms");
+const privateRoomsElement = document.querySelector<HTMLElement>("#privateRooms");
+const refreshRoomsElement = document.querySelector<HTMLButtonElement>("#refreshRooms");
+const createRoomFormElement = document.querySelector<HTMLFormElement>("#createRoomForm");
+const roomNameElement = document.querySelector<HTMLInputElement>("#roomName");
+const roomVisibilityElement = document.querySelector<HTMLSelectElement>("#roomVisibility");
+const roomModeElement = document.querySelector<HTMLSelectElement>("#roomMode");
+const shuffleModesElement = document.querySelector<HTMLInputElement>("#shuffleModes");
+const roomMapElement = document.querySelector<HTMLSelectElement>("#roomMap");
+const rotateMapsElement = document.querySelector<HTMLInputElement>("#rotateMaps");
+const roomScoreLimitElement = document.querySelector<HTMLInputElement>("#roomScoreLimit");
+const roomTimeLimitElement = document.querySelector<HTMLInputElement>("#roomTimeLimit");
+const roomMaxPlayersElement = document.querySelector<HTMLInputElement>("#roomMaxPlayers");
+const lobbyErrorElement = document.querySelector<HTMLElement>("#lobbyError");
+const gameModeElement = document.querySelector<HTMLElement>("#gameMode");
+const roundStatusElement = document.querySelector<HTMLElement>("#roundStatus");
+const leaveRoomElement = document.querySelector<HTMLButtonElement>("#leaveRoom");
 
 if (
   !canvasElement ||
@@ -178,11 +202,18 @@ if (
   !configCloseElement ||
   !mapSelectElement ||
   !weaponSelectElement ||
+  !teamSelectElement ||
   !nameInputElement ||
   !transportLabelElement ||
   !playersLabelElement ||
   !fpsLabelElement ||
   !frameMsLabelElement
+  || !lobbyElement || !activeRoomsElement || !emptyRoomsElement || !privateRoomsElement
+  || !refreshRoomsElement || !createRoomFormElement || !roomNameElement
+  || !roomVisibilityElement || !roomModeElement || !shuffleModesElement
+  || !roomMapElement || !rotateMapsElement || !roomScoreLimitElement
+  || !roomTimeLimitElement || !roomMaxPlayersElement || !lobbyErrorElement
+  || !gameModeElement || !roundStatusElement || !leaveRoomElement
 ) {
   throw new Error("Missing DOM nodes");
 }
@@ -192,11 +223,31 @@ const configPanel = configPanelElement;
 const configClose = configCloseElement;
 const mapSelect = mapSelectElement;
 const weaponSelect = weaponSelectElement;
+const teamSelect = teamSelectElement;
 const nameInput = nameInputElement;
 const transportLabel = transportLabelElement;
 const playersLabel = playersLabelElement;
 const fpsLabel = fpsLabelElement;
 const frameMsLabel = frameMsLabelElement;
+const lobby = lobbyElement;
+const activeRooms = activeRoomsElement;
+const emptyRooms = emptyRoomsElement;
+const privateRooms = privateRoomsElement;
+const refreshRooms = refreshRoomsElement;
+const createRoomForm = createRoomFormElement;
+const roomName = roomNameElement;
+const roomVisibility = roomVisibilityElement;
+const roomMode = roomModeElement;
+const shuffleModes = shuffleModesElement;
+const roomMap = roomMapElement;
+const rotateMaps = rotateMapsElement;
+const roomScoreLimit = roomScoreLimitElement;
+const roomTimeLimit = roomTimeLimitElement;
+const roomMaxPlayers = roomMaxPlayersElement;
+const lobbyError = lobbyErrorElement;
+const gameModeLabel = gameModeElement;
+const roundStatusLabel = roundStatusElement;
+const leaveRoom = leaveRoomElement;
 
 const drawingContext = canvas.getContext("2d");
 if (!drawingContext) {
@@ -258,6 +309,11 @@ const lastFootDustByPlayer = new Map<string, number>();
 let serverClockOffsetMs = 0;
 let latestSnapshotTick = -1;
 let configPanelOpen = false;
+let selectedRoomId = "general";
+let selectedRoomToken: string | undefined;
+let transportConfig: WebTransportConfigResponse = { enabled: false };
+let availableMaps: string[] = [];
+let roundState: RoundState | undefined;
 let pendingInputs: InputState[] = [];
 let localVisualCorrection: VisualCorrection = { x: 0, y: 0 };
 let lastLocalPredictionAt = 0;
@@ -266,11 +322,13 @@ let localRenderedPosition: Vec2 | undefined;
 nameInput.value = playerName;
 
 async function boot(): Promise<void> {
-  const [mapList, weaponList, transportConfig] = await Promise.all([
+  const [mapList, weaponList, loadedTransportConfig] = await Promise.all([
     fetchJson<MapListResponse>("/api/maps"),
     fetchJson<WeaponListResponse>("/api/weapons"),
     fetchJson<WebTransportConfigResponse>("/api/transport").catch(() => ({ enabled: false })),
   ]);
+  transportConfig = loadedTransportConfig;
+  availableMaps = mapList.maps;
   weapons = weaponList.weapons;
   selectedWeaponIndex = weaponList.defaultWeaponIndex;
   input.weaponIndex = selectedWeaponIndex;
@@ -280,6 +338,13 @@ async function boot(): Promise<void> {
     option.value = mapName;
     option.textContent = mapName.replace(/\.pms$/i, "");
     mapSelect.append(option);
+    roomMap.append(option.cloneNode(true));
+  }
+  for (const mode of GAME_MODES) {
+    const option = document.createElement("option");
+    option.value = mode;
+    option.textContent = MODE_LABELS[mode];
+    roomMode.append(option);
   }
   for (const weapon of weapons) {
     const option = document.createElement("option");
@@ -289,18 +354,145 @@ async function boot(): Promise<void> {
   }
   weaponSelect.value = String(selectedWeaponIndex);
   mapSelect.value = selectedMap;
-  await loadMap(selectedMap);
   const [, animations] = await Promise.all([
     preloadRenderAssets(),
     loadGostekAnimations(),
   ]);
   gostekAnimations = animations;
   audio.preload(PRELOADED_SOUND_FILES);
-  connect(transportConfig);
   bindEvents();
   resizeCanvas();
   requestAnimationFrame(draw);
   setInterval(sendInput, 1000 / 60);
+  await refreshLobby();
+  const invite = new URLSearchParams(location.search);
+  const inviteRoom = invite.get("room");
+  const inviteToken = invite.get("key");
+  if (inviteRoom && inviteToken) {
+    rememberPrivateRoom(inviteRoom, inviteToken);
+    const response = await fetchJson<RoomListResponse>("/api/rooms/remembered", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rooms: [{ id: inviteRoom, token: inviteToken }] }),
+    }).catch(() => ({ rooms: [] }));
+    if (response.rooms[0]) await joinRoom(response.rooms[0], inviteToken);
+  } else if (inviteRoom) {
+    const response = await fetchJson<RoomListResponse>("/api/rooms").catch(() => ({ rooms: [] }));
+    const invited = response.rooms.find((room) => room.id === inviteRoom);
+    if (invited) await joinRoom(invited);
+  }
+}
+
+async function refreshLobby(): Promise<void> {
+  lobbyError.textContent = "";
+  try {
+    const remembered = rememberedRoomCredentials();
+    const [publicResponse, privateResponse] = await Promise.all([
+      fetchJson<RoomListResponse>("/api/rooms"),
+      fetchJson<RoomListResponse>("/api/rooms/remembered", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ rooms: remembered }),
+      }),
+    ]);
+    renderRoomList(activeRooms, publicResponse.rooms.filter((room) => !room.empty || room.permanent), remembered);
+    renderRoomList(emptyRooms, publicResponse.rooms.filter((room) => room.empty && !room.permanent), remembered);
+    renderRoomList(privateRooms, privateResponse.rooms, remembered);
+  } catch (error) {
+    lobbyError.textContent = error instanceof Error ? error.message : "Could not load rooms";
+  }
+}
+
+function renderRoomList(container: HTMLElement, rooms: RoomSummary[], remembered: RememberedRoomCredential[]): void {
+  container.replaceChildren();
+  if (rooms.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "room-empty";
+    empty.textContent = "No rooms here right now.";
+    container.append(empty);
+    return;
+  }
+  for (const room of rooms) {
+    const row = document.createElement("article");
+    row.className = "room-row";
+    const details = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = room.name;
+    const subtitle = document.createElement("small");
+    subtitle.textContent = `${room.modeLabel} · ${room.map.replace(/\.pms$/i, "")}${room.visibility === "private" ? " · Private" : ""}`;
+    details.append(title, subtitle);
+    const count = document.createElement("span");
+    count.className = "room-count";
+    count.textContent = `${room.playerCount}/${room.maxPlayers}`;
+    const join = document.createElement("button");
+    join.type = "button";
+    join.textContent = room.playerCount >= room.maxPlayers ? "Full" : "Join";
+    join.disabled = room.playerCount >= room.maxPlayers;
+    join.addEventListener("click", () => {
+      const token = remembered.find((credential) => credential.id === room.id)?.token;
+      void joinRoom(room, token);
+    });
+    row.append(details, count, join);
+    container.append(row);
+  }
+}
+
+async function createAndJoinRoom(): Promise<void> {
+  lobbyError.textContent = "Creating room…";
+  try {
+    const response = await fetchJson<RoomCreateResponse>("/api/rooms", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: roomName.value,
+        visibility: roomVisibility.value,
+        modePolicy: shuffleModes.checked ? "shuffle" : "fixed",
+        modes: shuffleModes.checked ? GAME_MODES : [roomMode.value],
+        mapPolicy: rotateMaps.checked ? "rotate" : "fixed",
+        maps: rotateMaps.checked ? availableMaps : [roomMap.value],
+        scoreLimit: Number(roomScoreLimit.value),
+        timeLimitMinutes: Number(roomTimeLimit.value),
+        maxPlayers: Number(roomMaxPlayers.value),
+      }),
+    });
+    if (response.token) rememberPrivateRoom(response.room.id, response.token);
+    await joinRoom(response.room, response.token);
+  } catch (error) {
+    lobbyError.textContent = error instanceof Error ? error.message : "Could not create room";
+  }
+}
+
+async function joinRoom(room: RoomSummary, token?: string): Promise<void> {
+  lobbyError.textContent = "Joining…";
+  selectedRoomId = room.id;
+  selectedRoomToken = token;
+  if (token) rememberPrivateRoom(room.id, token);
+  const params = new URLSearchParams(location.search);
+  params.set("room", room.id);
+  if (token) params.set("key", token); else params.delete("key");
+  history.replaceState(null, "", `${location.pathname}?${params.toString()}`);
+  selectedMap = room.map;
+  mapSelect.value = selectedMap;
+  await loadMap(selectedMap);
+  lobby.hidden = true;
+  connect(transportConfig);
+}
+
+function rememberedRoomCredentials(): RememberedRoomCredential[] {
+  try {
+    const value = JSON.parse(localStorage.getItem("soldat-private-rooms-v1") ?? "[]");
+    return Array.isArray(value)
+      ? value.filter((item): item is RememberedRoomCredential => typeof item?.id === "string" && typeof item?.token === "string").slice(0, 50)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberPrivateRoom(id: string, token: string): void {
+  const rooms = rememberedRoomCredentials().filter((room) => room.id !== id);
+  rooms.unshift({ id, token });
+  localStorage.setItem("soldat-private-rooms-v1", JSON.stringify(rooms.slice(0, 50)));
 }
 
 function connect(transportConfig: WebTransportConfigResponse): void {
@@ -315,7 +507,8 @@ function connect(transportConfig: WebTransportConfigResponse): void {
         type: "hello",
         protocol: PROTOCOL_VERSION,
         name: playerName,
-        map: selectedMap,
+        roomId: selectedRoomId,
+        ...(selectedRoomToken ? { roomToken: selectedRoomToken } : {}),
       });
     },
   );
@@ -395,23 +588,30 @@ function bindEvents(): void {
     selectWeapon((selectedWeaponIndex + direction + weapons.length) % weapons.length);
     event.preventDefault();
   });
-  mapSelect.addEventListener("change", () => {
-    const requestedMap = mapSelect.value;
-    net?.send({
-      type: "hello",
-      protocol: PROTOCOL_VERSION,
-      name: playerName,
-      map: requestedMap,
-    });
-  });
+  mapSelect.disabled = true;
   nameInput.addEventListener("change", () => {
     playerName = nameInput.value.trim() || playerName;
     nameInput.value = playerName;
     localStorage.setItem("soldat-web-name", playerName);
-    net?.send({ type: "hello", protocol: PROTOCOL_VERSION, name: playerName, map: selectedMap });
+    net?.send({ type: "hello", protocol: PROTOCOL_VERSION, name: playerName, roomId: selectedRoomId, ...(selectedRoomToken ? { roomToken: selectedRoomToken } : {}) });
   });
   weaponSelect.addEventListener("change", () => {
     selectWeapon(Number(weaponSelect.value));
+  });
+  teamSelect.addEventListener("change", () => {
+    net?.send({ type: "team", team: Number(teamSelect.value) as 1 | 2 | 3 | 4 });
+  });
+  refreshRooms.addEventListener("click", () => void refreshLobby());
+  createRoomForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void createAndJoinRoom();
+  });
+  leaveRoom.addEventListener("click", () => location.assign(location.pathname));
+  roomMode.addEventListener("change", () => {
+    const mode = roomMode.value as GameMode;
+    const compatible = availableMaps.find((candidate) => inferredMapModes(candidate).includes(mode));
+    if (compatible) roomMap.value = compatible;
+    roomScoreLimit.value = String(defaultScoreLimit(mode));
   });
 }
 
@@ -536,6 +736,17 @@ function handleServerMessage(message: ServerMessage): void {
       latestSnapshotTick = message.tick;
       snapshots.players = message.players;
       snapshots.projectiles = message.projectiles;
+      roundState = message.round;
+      const localTeam = message.players.find((player) => player.id === localId)?.team;
+      if (localTeam) teamSelect.value = String(localTeam);
+      const fourTeams = message.round.mode === "teammatch";
+      for (const option of [...teamSelect.options]) option.hidden = !fourTeams && Number(option.value) > 2;
+      teamSelect.disabled = !["teammatch", "ctf", "infiltration", "htf"].includes(message.round.mode);
+      gameModeLabel.textContent = message.round.modeLabel;
+      const seconds = Math.max(0, Math.ceil(message.round.ticksRemaining / 60));
+      roundStatusLabel.textContent = message.round.phase === "intermission"
+        ? `Next round in ${seconds}s`
+        : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}${message.round.teamScores[1] || message.round.teamScores[2] ? ` · ${message.round.teamScores[1]}–${message.round.teamScores[2]}` : ""}`;
       serverClockOffsetMs += (message.serverTime - Date.now() - serverClockOffsetMs) * 0.08;
       snapshotHistory.push({
         receivedAt: Date.now(),
@@ -751,6 +962,7 @@ function draw(now = 0): void {
   drawStaticMapLayer(map, 0, viewBounds);
   drawShells(viewBounds);
   drawProjectiles(projectiles, viewBounds);
+  drawObjectives(viewBounds);
   drawJetTrails(viewBounds);
   drawPlayers(players, viewBounds);
   drawWorldParticles(viewBounds);
@@ -758,6 +970,30 @@ function draw(now = 0): void {
   drawStaticMapLayer(map, 1, viewBounds);
   context.restore();
   drawDefaultInterface(local);
+}
+
+function drawObjectives(viewBounds: Bounds): void {
+  if (!roundState) return;
+  for (const objective of roundState.objectives) {
+    if (objective.x < viewBounds.minX - 40 || objective.x > viewBounds.maxX + 40 || objective.y < viewBounds.minY - 40 || objective.y > viewBounds.maxY + 40) continue;
+    const color = objective.kind === "alpha" ? "#e3443e"
+      : objective.kind === "bravo" ? "#3d8eff"
+      : objective.kind === "bow" ? "#d2a65a" : "#f5df3d";
+    context.save();
+    context.translate(objective.x, objective.y);
+    context.strokeStyle = "#17120b";
+    context.fillStyle = color;
+    context.lineWidth = 2;
+    context.beginPath();
+    context.moveTo(-2, 12);
+    context.lineTo(-2, -14);
+    context.lineTo(15, -9);
+    context.lineTo(-2, -2);
+    context.closePath();
+    context.fill();
+    context.stroke();
+    context.restore();
+  }
 }
 
 function drawDefaultInterface(player: SnapshotPlayer | undefined): void {
@@ -2032,6 +2268,7 @@ function simPlayerFromSnapshot(snapshot: SnapshotPlayer): SimPlayer {
     id: snapshot.id,
     name: snapshot.name,
     color: snapshot.color,
+    team: snapshot.team,
     x: snapshot.x,
     y: snapshot.y,
     vx: snapshot.vx,
@@ -2097,6 +2334,7 @@ function snapshotFromLocalPlayer(
     id: player.id,
     name: fallback?.name ?? player.name,
     color: player.color,
+    team: fallback?.team ?? player.team ?? 0,
     x: player.x,
     y: player.y,
     vx: player.vx,
@@ -3186,8 +3424,8 @@ function triangleArea(a: Vec2, b: Vec2, c: Vec2): number {
   return Math.abs((a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y)) / 2);
 }
 
-async function fetchJson<T>(path: string): Promise<T> {
-  const response = await fetch(path);
+async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init);
   if (!response.ok) {
     throw new Error(`${path} returned ${response.status}`);
   }

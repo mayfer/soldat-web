@@ -11,12 +11,15 @@ movement timing, collision, character posing, particles, terrain shading, HUD,
 camera aim offset, audio, death, and packet delivery. This pass replaced the
 core movement/collision path, core Gostek pose, default HUD/cursor, camera, and
 transport policy with source-traced implementations and tests. Primary weapon
-attachment and the standard Fire-origin path are now source-traced as well.
+attachment and the standard Fire-origin path are now source-traced as well. A
+multi-room lobby and the seven classic game styles are now functional, with
+the objective/scoring constants below traced to the same source baseline.
 
 It is still not the complete Soldat engine. The largest remaining fidelity
 gaps are textured vertex terrain, special/team collision state, the complete
 Gostek/equipment/corpse renderer, TSpark/weather, full weapon/bullet behavior,
-game modes, menus/chat/scoreboard/minimap, and the native audio registry.
+exact flag-object animation, menus/chat/scoreboard/minimap, and the native
+audio registry.
 
 The rule for future work is: transliterate source behavior first, preserve its
 fixed-tick ordering and assignment semantics, and require numerical traces or
@@ -173,6 +176,43 @@ Only a small sound subset is loaded and the port still has invented random
 pitch/throttling. Native has a full sample registry, spatial variants,
 dedicated channels, loops, and map-step families.
 
+## Classic game modes and rooms
+
+All native `GAMESTYLE_*` values from `Constants.pas:347-353` are represented:
+Deathmatch, Pointmatch, Teammatch, Capture the Flag, Rambomatch, Infiltration,
+and Hold the Flag. The room applies mode-aware team assignment/spawns,
+friendly-fire rejection, individual/team score limits, timed rounds, and a
+five-second intermission before applying the configured mode/map policy.
+
+The objective implementation follows the source constants and branches:
+
+- CTF uses spawn teams 5/6, `BASE_RADIUS=75`, `TOUCHDOWN_RADIUS=28`, enemy
+  take/carry, death or disconnect drop, teammate return, own-flag-at-base
+  capture gating, and the native 25-second `FLAG_TIMEOUT`.
+- Pointmatch uses the yellow flag (spawn team 14), doubles a carrier's kill
+  value, and applies the source 1/2/4/8/16/32 multikill ladder over the native
+  180-tick interval (`Sprites.pas:1656-1684`).
+- Teammatch supports Alpha, Bravo, Charlie, and Delta team scores. The other
+  team objective modes use Alpha/Bravo and expose reliable in-game switching.
+- Rambomatch spawns the bow at team 15, grants the bundled Rambo Bow while it
+  is held, and scores only kills involving Rambo while a holder exists.
+- Infiltration gives Alpha the source-default 30-point objective capture and
+  Bravo one defense point per five seconds while both teams are present and
+  the objective is home (`Things.pas:821-844`, `ServerLoop.pas:539-552`).
+- Hold the Flag gives the carrier's team one point per source-default five
+  seconds while both teams are present (`ServerLoop.pas:554-580`).
+
+The lobby registry always owns a non-removable General Admission room. It
+validates/bounds creation payloads, routes both WebTransport and WebSocket from
+the same hello, keeps private credentials out of public listings, and accepts
+only locally remembered private id/token pairs for rediscovery. Active public
+rooms sort first, General Admission remains in the main group when empty, and
+empty user-created rooms are deliberately grouped last.
+
+Remaining fidelity work in this subsystem is the native articulated flag PO
+animation, exact team wave-respawn timing, survival variants, and the original
+scoreboard/limbo presentation.
+
 ## Multiplayer and WebTransport
 
 ### Implemented transport path
@@ -180,7 +220,8 @@ dedicated channels, loops, and map-step families.
 The old adapter put every message on lossy datagrams and its optional native
 module had not installed its ARM64 binary. The normal development path now
 uses the native `@fails-components/webtransport` HTTP/3 implementation and
-connects sessions directly to the Bun authoritative room:
+connects sessions to the Bun room registry, which routes the versioned hello
+directly to the selected authoritative room:
 
 - datagrams carry current input and compact snapshots, because newer state
   supersedes older state;
@@ -195,10 +236,11 @@ fragments; the receiver reassembles only the newest tick, so a 32-player
 snapshot remains supersedable datagram traffic instead of blocking durable
 events on the reliable stream.
 
-The room now requires a valid versioned hello before creating a player,
+The registry now requires a valid versioned hello before routing a player,
 validates all input fields, rejects stale sequences, limits packet sizes and
-concurrent WebTransport sessions, restricts map changes to the host, advances
-with an elapsed-time 60 Hz clock, and owns the death countdown. WebTransport
+concurrent WebTransport sessions, keeps map changes under round-policy control,
+advances each room with an elapsed-time 60 Hz clock, and owns the death
+countdown. WebTransport
 startup/session waits are bounded, essential-stream failure reconnects through
 WebSocket before retrying QUIC, and oversized reliable client frames are
 rejected before buffering.
@@ -216,8 +258,8 @@ still snap deliberately.
 - delta/interest encoding and measured high-player-count bandwidth;
 - redundant edge-input history so a one-tick jump/prone press survives a lost
   input datagram;
-- explicit shot IDs/seeds and lag-compensation policy;
-- authentication, per-origin/rate policy, and robust host transfer;
+- server-side rewind/lag-compensation policy for hits;
+- account authentication and production per-origin/rate policy;
 - multi-client automated loss, duplication, reordering, and latency tests;
 - browser compatibility coverage beyond the current Chrome/loopback path;
 - production admission, origin, certificate-rotation, and rate-limit policy.

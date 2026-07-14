@@ -7,7 +7,7 @@ import type {
 } from "../shared/protocol";
 import { DEFAULT_WEAPON_INDEX } from "../shared/weapons";
 import { DEFAULT_MAP, listMaps, loadMap, normalizeMapName } from "./maps";
-import { GameRoom } from "./room";
+import { RoomRegistry } from "./roomRegistry";
 import { bundleClient, serveAsset, servePublic } from "./static";
 import { maybeStartWebTransport } from "./webtransport";
 
@@ -16,9 +16,8 @@ type SocketData = {
 };
 
 const port = Number(Bun.env.PORT ?? 3000);
-const room = await GameRoom.create();
-room.start();
-const webTransportConfig: WebTransportConfigResponse = await maybeStartWebTransport(room, {
+const rooms = await RoomRegistry.create();
+const webTransportConfig: WebTransportConfigResponse = await maybeStartWebTransport(rooms, {
   port: Number(Bun.env.WT_PORT ?? 4433),
   path: Bun.env.WT_PATH,
   certFile: Bun.env.WT_CERT_FILE,
@@ -54,7 +53,7 @@ const server = Bun.serve<SocketData>({
 
     if (url.pathname === "/api/weapons") {
       const response: WeaponListResponse = {
-        weapons: room.getWeaponDefinitions(),
+        weapons: rooms.generalRoom.getWeaponDefinitions(),
         defaultWeaponIndex: DEFAULT_WEAPON_INDEX,
       };
       return json(response);
@@ -62,6 +61,23 @@ const server = Bun.serve<SocketData>({
 
     if (url.pathname === "/api/transport") {
       return json(webTransportConfig);
+    }
+
+    if (url.pathname === "/api/rooms" && request.method === "GET") {
+      return json({ rooms: rooms.publicRooms() });
+    }
+
+    if (url.pathname === "/api/rooms" && request.method === "POST") {
+      try {
+        return json(await rooms.createRoom(await request.json()), 201);
+      } catch (error) {
+        return json({ error: error instanceof Error ? error.message : "Could not create room" }, 400);
+      }
+    }
+
+    if (url.pathname === "/api/rooms/remembered" && request.method === "POST") {
+      const body = await request.json().catch(() => ({})) as { rooms?: Array<{ id: string; token: string }> };
+      return json({ rooms: rooms.rememberedRooms(Array.isArray(body.rooms) ? body.rooms : []) });
     }
 
     if (url.pathname.startsWith("/api/map/")) {
@@ -87,7 +103,7 @@ const server = Bun.serve<SocketData>({
   },
   websocket: {
     open(ws: ServerWebSocket<SocketData>) {
-      room.addConnection({
+      rooms.addConnection({
         id: ws.data.id,
         transport: "websocket",
         sendReliable: (message) => ws.send(message),
@@ -95,18 +111,19 @@ const server = Bun.serve<SocketData>({
       });
     },
     message(ws: ServerWebSocket<SocketData>, message: string | Buffer) {
-      room.handleRawMessage(ws.data.id, message.toString());
+      rooms.handleRawMessage(ws.data.id, message.toString());
     },
     close(ws: ServerWebSocket<SocketData>) {
-      room.removeConnection(ws.data.id);
+      rooms.removeConnection(ws.data.id);
     },
   },
 });
 
 console.info(`Soldat web server listening on http://127.0.0.1:${server.port}`);
 
-function json(value: unknown): Response {
+function json(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {
+    status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
