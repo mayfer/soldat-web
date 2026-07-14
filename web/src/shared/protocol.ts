@@ -7,8 +7,8 @@ import {
 import type { WeaponListResponse } from "./weapons";
 import type { RoundState, RoomConfig, RoomSummary, TeamId } from "./gameModes";
 
-// v8 adds authoritative weapon slots, throwing commands, and world pickups.
-export const PROTOCOL_VERSION = 8;
+// v9 adds the source-native Punch/bije body animation to snapshots.
+export const PROTOCOL_VERSION = 9;
 
 export type TransportName = "websocket" | "webtransport";
 

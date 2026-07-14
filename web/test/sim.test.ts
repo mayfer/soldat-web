@@ -16,6 +16,47 @@ import {
 } from "../src/shared/sim";
 
 describe("player movement simulation", () => {
+  test("plays the native 18-frame Punch body animation for knife fire", () => {
+    const player = testPlayer(0, 0);
+    player.input.fire = true;
+
+    stepPlayer(player, airMap(), 1 / 60, { usesPunchAnimation: true });
+    expect({ animation: player.bodyAnimation, frame: player.bodyFrame }).toEqual({
+      animation: "punch",
+      frame: 2,
+    });
+
+    // BodyApplyAnimation does not restart an already active Punch while Fire
+    // remains held. It reaches frame 18 after 17 simulation ticks.
+    stepPlayer(player, airMap(), 16 / 60, { usesPunchAnimation: true });
+    expect({ animation: player.bodyAnimation, frame: player.bodyFrame }).toEqual({
+      animation: "punch",
+      frame: 18,
+    });
+
+    // Control's general final-frame branch returns to Stand, and another held
+    // tick begins the next Punch just as in the native game.
+    stepPlayer(player, airMap(), 1 / 60, { usesPunchAnimation: true });
+    expect({ animation: player.bodyAnimation, frame: player.bodyFrame }).toEqual({
+      animation: "stand",
+      frame: 1,
+    });
+    stepPlayer(player, airMap(), 1 / 60, { usesPunchAnimation: true });
+    expect({ animation: player.bodyAnimation, frame: player.bodyFrame }).toEqual({
+      animation: "punch",
+      frame: 2,
+    });
+  });
+
+  test("does not use Punch for ordinary firearm input", () => {
+    const player = testPlayer(0, 0);
+    player.input.fire = true;
+
+    stepPlayer(player, airMap(), 1 / 60);
+
+    expect(player.bodyAnimation).toBe("stand");
+  });
+
   test("prefers active neutral spawns and falls back only to active team spawns", () => {
     const originalRandom = Math.random;
     Math.random = () => 0;

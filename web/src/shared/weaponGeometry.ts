@@ -82,8 +82,11 @@ export function heldWeaponDrawRecord(
   name: string | undefined,
   pose: GostekSkeletonPose,
   direction: -1 | 1,
-): HeldWeaponDrawRecord {
-  const geometry = weaponGeometry(name);
+): HeldWeaponDrawRecord | undefined {
+  // GostekGraphics.pas only enables a primary sprite when WeaponNumToIndex is
+  // in the rendered weapon range. NOWEAPON/Punch has no primary attachment.
+  const geometry = WEAPON_GEOMETRY.get(name ?? "");
+  if (!geometry) return undefined;
   const point16 = requiredPoint(pose, 16);
   const point2 = requiredPoint(pose, geometry.point2);
   const flipped = direction !== 1;

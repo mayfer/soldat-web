@@ -50,6 +50,7 @@ export type SoldatAnimationName =
   | "prone"
   | "proneMove"
   | "getUp"
+  | "punch"
   | "throwWeapon";
 
 export type SimPlayer = {
@@ -125,6 +126,8 @@ export type StepPlayerOptions = {
   controlsEnabled?: boolean;
   /** Canonical POA frames used to retain native Skeleton.Pos[15] across ticks. */
   gostekAnimations?: GostekAnimationLibrary;
+  /** The equipped native weapon is NOWEAPON/Punch or Combat Knife. */
+  usesPunchAnimation?: boolean;
 };
 
 export type SimProjectile = {
@@ -233,6 +236,7 @@ const SOLDAT_ANIMATION_DEFS: Record<
   prone: { frames: 27, speed: 1, loop: false },
   proneMove: { frames: 28, speed: 2, loop: true },
   getUp: { frames: 25, speed: 1, loop: false },
+  punch: { frames: 18, speed: 1, loop: false },
   throwWeapon: { frames: 26, speed: 1, loop: false },
 };
 
@@ -416,6 +420,7 @@ export function stepPlayer(
         map,
         options.controlsEnabled !== false,
         options.gostekAnimations,
+        options.usesPunchAnimation === true,
       ) || respawned;
   }
   return respawned;
@@ -459,6 +464,7 @@ function stepPlayerSoldatTick(
   map: PmsMap,
   controlsEnabled: boolean,
   gostekAnimations: GostekAnimationLibrary | undefined,
+  usesPunchAnimation: boolean,
 ): boolean {
   // ServerLoop increments MainTickCounter before sprite updates.
   player.simulationTick = (player.simulationTick ?? 0) + 1;
@@ -495,7 +501,7 @@ function stepPlayerSoldatTick(
     player.input.aimY = soldatSmallInt(
       player.input.aimY + webVelocityToSoldat(player.vy),
     );
-    applySoldatControls(player, controlDirection);
+    applySoldatControls(player, controlDirection, usesPunchAnimation);
   }
   player.direction = player.input.aimX >= player.x ? 1 : -1;
   refreshRetainedPoint15(player, gostekAnimations);
@@ -694,11 +700,24 @@ function soldatFireOriginCollides(map: PmsMap, origin: Vec2): boolean {
   return false;
 }
 
-function applySoldatControls(player: SimPlayer, direction: -1 | 1): void {
+function applySoldatControls(
+  player: SimPlayer,
+  direction: -1 | 1,
+  usesPunchAnimation: boolean,
+): void {
   const networkInput = player.input;
   const resolved = resolveConflictingDirections(player, networkInput);
   player.input = resolved.input;
   try {
+    // Control.pas starts Punch for both NOWEAPON and KNIFE while Fire is held.
+    // BodyApplyAnimation deliberately does not restart the same animation.
+    if (
+      usesPunchAnimation &&
+      player.input.fire &&
+      !isRollingAnimation(player.bodyAnimation)
+    ) {
+      setAnimation(player, "body", "punch", 1);
+    }
     applyProneTransitions(player, direction);
     const input = player.input;
 
@@ -750,11 +769,24 @@ function applySoldatControls(player: SimPlayer, direction: -1 | 1): void {
 
     synchronizeRollAnimations(player);
     finishRollIfComplete(player, direction);
+    finishPunchIfComplete(player);
   } finally {
     // A network packet describes raw held keys. Native conflict handling
     // mutates only the current ControlSprite invocation, not the packet that is
     // reused if a datagram is lost.
     player.input = networkInput;
+  }
+}
+
+function finishPunchIfComplete(player: SimPlayer): void {
+  if (
+    player.bodyAnimation === "punch" &&
+    player.bodyFrame === SOLDAT_ANIMATION_DEFS.punch.frames
+  ) {
+    // The general final-frame branch at Control.pas:2108 returns Punch to the
+    // position-appropriate idle body animation. The reduced simulator uses
+    // Stand for that body state, as it already does for completed rolls.
+    setAnimation(player, "body", "stand", 1);
   }
 }
 
@@ -1428,8 +1460,16 @@ export function spawnThrownKnife(
   const frame = clamp(1 + Math.floor(clamp(chargeTicks, 0, 30) / 2), 1, 16);
   const charge = clamp(frame, 8, 16) / 16;
   const speedTick = soldatSingle(knife.speed * 1.5 * charge);
-  const vx = soldatVelocityToWeb(soldatSingle(direction.x * speedTick));
-  const vy = soldatVelocityToWeb(soldatSingle(direction.y * speedTick));
+  // Control.pas scales SpriteParts.Velocity by the hidden THROWNKNIFE's
+  // InheritedVelocity, then adds it to the charged cursor-direction velocity.
+  // The stock normal and realistic knife configs both set this coefficient to
+  // zero, but retain the operation for weapon-mod parity.
+  const sourceVelocityX = owner.fireVelocityX ?? owner.vx;
+  const sourceVelocityY = owner.fireVelocityY ?? owner.vy;
+  const inheritedVX = soldatSingle(webVelocityToSoldat(sourceVelocityX) * knife.inheritedVelocity);
+  const inheritedVY = soldatSingle(webVelocityToSoldat(sourceVelocityY) * knife.inheritedVelocity);
+  const vx = soldatVelocityToWeb(soldatSingle(direction.x * speedTick + inheritedVX));
+  const vy = soldatVelocityToWeb(soldatSingle(direction.y * speedTick + inheritedVY));
   return {
     id,
     ownerId: owner.id,
@@ -1450,6 +1490,33 @@ export function spawnThrownKnife(
     weaponName: knife.name,
     bulletStyle: 13,
     color: "#f8f8f8",
+  };
+}
+
+/**
+ * Things.pas CreateThing weapon branch. Native guns are two-point Verlet
+ * skeletons: both points inherit player velocity, then cursor-direction
+ * offsets of 0.01 and 3 tick-pixels are applied. The web pickup stores their
+ * center, so its translational velocity is the mean of those point deltas.
+ */
+export function thrownWeaponPickupVelocity(owner: SimPlayer): Vec2 {
+  const point15 = soldatVector(
+    owner.firePoint15X ?? owner.retainedPoint15X ?? owner.x,
+    owner.firePoint15Y ?? owner.retainedPoint15Y ?? owner.y - 12,
+  );
+  const direction = soldatNormalize({
+    x: owner.input.aimX - point15.x,
+    y: owner.input.aimY - point15.y,
+  });
+  const playerVX = webVelocityToSoldat(owner.vx);
+  const playerVY = webVelocityToSoldat(owner.vy);
+  const firstVX = soldatSingle(playerVX + soldatSingle(direction.x * 0.01));
+  const firstVY = soldatSingle(playerVY + soldatSingle(direction.y * 0.01));
+  const secondVX = soldatSingle(playerVX + soldatSingle(direction.x * 3));
+  const secondVY = soldatSingle(playerVY + soldatSingle(direction.y * 3));
+  return {
+    x: soldatVelocityToWeb(soldatSingle((firstVX + secondVX) / 2)),
+    y: soldatVelocityToWeb(soldatSingle((firstVY + secondVY) / 2)),
   };
 }
 

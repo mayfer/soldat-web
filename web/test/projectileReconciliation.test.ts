@@ -6,6 +6,7 @@ import {
   nextAuthoritativeFireId,
   projectilePredictionKey,
   projectileVisualCorrection,
+  schedulePredictedFire,
 } from "../src/shared/projectileReconciliation";
 
 describe("predicted projectile reconciliation", () => {
@@ -55,6 +56,16 @@ describe("predicted projectile reconciliation", () => {
     expect(nextAuthoritativeFireId(9, 7)).toBe(8);
     expect(nextAuthoritativeFireId(9, 8)).toBe(9);
     expect(nextAuthoritativeFireId(9, 9)).toBeUndefined();
+  });
+
+  test("does not let 20 Hz snapshots rewind automatic-fire cadence", () => {
+    const interval = 10 / 60;
+    const firstDeadline = schedulePredictedFire(1_000, 0, interval)!;
+    expect(firstDeadline).toBeCloseTo(1_166.6666667, 5);
+    expect(schedulePredictedFire(1_050, firstDeadline, interval)).toBeUndefined();
+    expect(schedulePredictedFire(1_100, firstDeadline, interval)).toBeUndefined();
+    expect(schedulePredictedFire(1_150, firstDeadline, interval)).toBeUndefined();
+    expect(schedulePredictedFire(1_167, firstDeadline, interval)).toBeGreaterThan(1_300);
   });
 });
 

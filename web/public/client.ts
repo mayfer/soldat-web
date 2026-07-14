@@ -73,6 +73,7 @@ import {
   decayProjectileVisualCorrection,
   projectilePredictionKey,
   projectileVisualCorrection,
+  schedulePredictedFire,
   type ProjectileVisualCorrection,
 } from "../src/shared/projectileReconciliation";
 import {
@@ -333,6 +334,7 @@ let throwConsumedForHold = false;
 let knifeChargeTicks = 0;
 let pendingThrowCommandSeq = -1;
 let lastPredictedThrowId = 0;
+let nextPredictedFireAt = 0;
 
 nameInput.value = playerName;
 
@@ -772,6 +774,7 @@ function handleServerMessage(message: ServerMessage): void {
       knifeChargeTicks = 0;
       pendingThrowCommandSeq = -1;
       lastPredictedThrowId = 0;
+      nextPredictedFireAt = 0;
       localProjectileEffects.length = 0;
       projectileFirstSeenAt.clear();
       localPredicted = undefined;
@@ -789,6 +792,7 @@ function handleServerMessage(message: ServerMessage): void {
     case "mapChanged":
       if (message.map !== selectedMap) {
         localPredicted = undefined;
+        nextPredictedFireAt = 0;
         pendingInputs = [];
         resetLocalPredictionRendering();
         selectedMap = message.map;
@@ -2156,7 +2160,10 @@ function reconcileLocalPlayer(snapshot: SnapshotPlayer | undefined): void {
     map,
     pendingInputs,
     snapshot.inputSeq,
-    { gostekAnimations },
+    {
+      gostekAnimations,
+      usesPunchAnimation: usesPunchAnimation(weapons[selectedWeaponIndex]),
+    },
   );
   if (localPredicted) {
     const lifeStateChanged =
@@ -2222,8 +2229,15 @@ function predictLocalPlayer(sample: InputState): void {
   }
   localPredicted.input = { ...sample };
   localPredicted.weaponIndex = selectedWeaponIndex;
-  stepPlayer(localPredicted, map, SOLDAT_TICK_SECONDS, { gostekAnimations });
+  stepPlayer(localPredicted, map, SOLDAT_TICK_SECONDS, {
+    gostekAnimations,
+    usesPunchAnimation: usesPunchAnimation(weapons[selectedWeaponIndex]),
+  });
   lastLocalPredictionAt = performance.now();
+}
+
+function usesPunchAnimation(weapon: WeaponDefinition | undefined): boolean {
+  return weapon?.name === "Combat Knife" || weapon?.name === "Punch";
 }
 
 function predictLocalFire(): void {
@@ -2237,7 +2251,13 @@ function predictLocalFire(): void {
   if (weapon.fireMode === 2 && localPredicted.wasFiring) {
     return;
   }
-  if (localPredicted.fireCooldown > 0) {
+  const now = performance.now();
+  const nextFireAt = schedulePredictedFire(
+    now,
+    nextPredictedFireAt,
+    fireIntervalSeconds(weapon),
+  );
+  if (nextFireAt === undefined) {
     return;
   }
 
@@ -2249,6 +2269,7 @@ function predictLocalFire(): void {
     return;
   }
 
+  nextPredictedFireAt = nextFireAt;
   localPredicted.fireCooldown = fireIntervalSeconds(weapon);
   localPredicted.ammoByWeapon[weapon.index] = Math.max(0, ammoInClip - 1);
   if (localPredicted.ammoByWeapon[weapon.index] === 0 && weapon.reloadTimeTicks > 3) {
@@ -2567,6 +2588,7 @@ function selectWeapon(index: number): void {
     localPredicted.reloadTimer = 0;
   }
   if (previousWeaponIndex !== index) {
+    nextPredictedFireAt = Math.max(nextPredictedFireAt, performance.now() + 80);
     audio.play("changeweapon.wav", 1);
     recordPredictedLocalEvent("weaponSwitch", index);
   }
@@ -2715,6 +2737,7 @@ function drawHeldWeapon(
   direction: -1 | 1,
 ): void {
   const record = heldWeaponDrawRecord(player.weaponName, pose, direction);
+  if (!record) return;
   const sprite = weaponSprite(player.weaponName, record.flipped);
   const geometry = weaponGeometry(player.weaponName);
   context.save();

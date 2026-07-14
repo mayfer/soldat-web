@@ -18,6 +18,7 @@ export const SOLDAT_ANIMATION_POA_FILES = {
   prone: "lezy.poa",
   proneMove: "lezyidzie.poa",
   getUp: "wstaje.poa",
+  punch: "bije.poa",
   throwWeapon: "wyrzuca.poa",
 } as const satisfies Record<SoldatAnimationName, string>;
 
@@ -39,7 +40,6 @@ export const UNREPRESENTED_NATIVE_BODY_ANIMATIONS = {
   slideBack: { poaFile: "slideback.poa", aimMode: "locksArms" },
   change: { poaFile: "change.poa", aimMode: "locksArms" },
   weaponNone: { poaFile: "bezbroni.poa", aimMode: "locksArms" },
-  punch: { poaFile: "bije.poa", aimMode: "locksArms" },
   reloadBow: { poaFile: "strzala.poa", aimMode: "locksArms" },
   barret: { poaFile: "barret.poa", aimMode: "tracksAim" },
   cigar: { poaFile: "cigar.poa", aimMode: "locksArms" },
@@ -223,6 +223,7 @@ const BODY_POINT_INDICES = [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20] as cons
 const AIM_LOCKED_REDUCED_BODY_ANIMATIONS = new Set<SoldatAnimationName>([
   "roll",
   "rollBack",
+  "punch",
   "throwWeapon",
 ]);
 

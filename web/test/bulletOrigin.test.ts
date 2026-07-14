@@ -144,9 +144,9 @@ describe("source firearm origin", () => {
     const pose = composeGostekSkeleton(poseInputFor(player), animations);
     const point16 = pose.points[15];
     const point15 = pose.points[14];
-    const right = heldWeaponDrawRecord("Ak-74", pose, 1);
-    const left = heldWeaponDrawRecord("HK MP5", pose, -1);
-    const knife = heldWeaponDrawRecord("Combat Knife", pose, 1);
+    const right = heldWeaponDrawRecord("Ak-74", pose, 1)!;
+    const left = heldWeaponDrawRecord("HK MP5", pose, -1)!;
+    const knife = heldWeaponDrawRecord("Combat Knife", pose, 1)!;
 
     expect(right.x).toBe(point16.x);
     expect(right.y).toBe(point16.y + 1);
@@ -163,6 +163,12 @@ describe("source firearm origin", () => {
         pose.points[19].x - point16.x,
       ),
     );
+  });
+
+  test("renders NOWEAPON/Punch as empty hands after throwing a knife", () => {
+    const player = sourcePlayer();
+    const pose = composeGostekSkeleton(poseInputFor(player), animations);
+    expect(heldWeaponDrawRecord("Punch", pose, 1)).toBeUndefined();
   });
 
   test("advances a newly created local bullet through its native creation tick", () => {

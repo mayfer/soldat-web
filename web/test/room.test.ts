@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { PROTOCOL_VERSION, type ServerMessage } from "../src/shared/protocol";
-import { createEmptyInput, spawnThrownKnife } from "../src/shared/sim";
+import { createEmptyInput, spawnThrownKnife, thrownWeaponPickupVelocity } from "../src/shared/sim";
 import type { SimPlayer, SimProjectile, SimWeaponPickup } from "../src/shared/sim";
 import type { PmsMap } from "../src/shared/pms";
 import type { ObjectiveState, RoomConfig } from "../src/shared/gameModes";
@@ -163,6 +163,19 @@ describe("knife-only deathmatch and weapon things", () => {
     expect(fullThrow.damage).toBe(193.5);
     expect(fullThrow.gravityScale).toBeCloseTo(486 / 1150, 8);
 
+    player.fireVelocityX = 240;
+    player.fireVelocityY = 60;
+    const stockMovingThrow = spawnThrownKnife(-3, player, knife, 3, 30);
+    expect(stockMovingThrow.vx).toBe(540);
+    expect(stockMovingThrow.vy).toBe(0);
+    const moddedMovingThrow = spawnThrownKnife(
+      -4, player, { ...knife, inheritedVelocity: 0.5 }, 4, 30,
+    );
+    expect(moddedMovingThrow.vx).toBe(660);
+    expect(moddedMovingThrow.vy).toBe(30);
+    player.fireVelocityX = undefined;
+    player.fireVelocityY = undefined;
+
     room.handleParsedMessage(player.id, {
       type: "input",
       input: {
@@ -233,12 +246,24 @@ describe("knife-only deathmatch and weapon things", () => {
     player.primaryWeaponIndex = m79.index;
     player.weaponIndex = m79.index;
     player.ammoByWeapon[m79.index] = 1;
+    player.retainedPoint15X = player.x;
+    player.retainedPoint15Y = player.y - 12;
+    player.retainedPoint16X = player.x;
+    player.retainedPoint16Y = player.y - 10;
+    player.input.aimX = player.x + 500;
+    player.input.aimY = player.y - 12;
+    const throwVelocity = thrownWeaponPickupVelocity(player);
+    expect(throwVelocity.x).toBeCloseTo(90.3, 5);
+    expect(throwVelocity.y).toBe(0);
     debug.beginWeaponThrow(player, 1, 0);
     for (let tick = 0; tick < 18; tick += 1) debug.stepWeaponDropsAndPickups();
     expect(debug.weaponPickups.size).toBe(0);
     expect(player).toMatchObject({ bodyAnimation: "throwWeapon", bodyFrame: 19 });
     debug.stepWeaponDropsAndPickups();
-    expect([...debug.weaponPickups.values()][0]).toMatchObject({ weaponName: "M79", ammo: 1 });
+    const dropped = [...debug.weaponPickups.values()][0];
+    expect(dropped).toMatchObject({ weaponName: "M79", ammo: 1, ageTicks: 1 });
+    expect(dropped.vx).toBeGreaterThan(89);
+    expect(dropped.x).toBeGreaterThan(player.retainedPoint16X!);
     expect(room.getWeaponDefinitions()[player.weaponIndex].name).toBe("Punch");
   });
 });

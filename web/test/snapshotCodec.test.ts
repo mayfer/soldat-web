@@ -18,6 +18,8 @@ import {
 describe("binary snapshot datagrams", () => {
   test("round-trips complete player and projectile state", () => {
     const snapshot = fixtureSnapshot(1, 1);
+    snapshot.players[0].bodyAnimation = "punch";
+    snapshot.players[0].bodyFrame = 11;
     const encoded = encodeSnapshotDatagram(snapshot);
     expect(isSnapshotDatagram(encoded)).toBe(true);
     expect(decodeSnapshotDatagram(encoded)).toEqual(snapshot);

@@ -7,7 +7,7 @@ import type {
 import type { SoldatAnimationName } from "./sim";
 import { GAME_MODES, MODE_LABELS, type FlagKind, type FlagStatus, type RoundState } from "./gameModes";
 
-const MAGIC = new Uint8Array([0x53, 0x4e, 0x50, 0x07]); // "SNP" + codec version 7
+const MAGIC = new Uint8Array([0x53, 0x4e, 0x50, 0x08]); // "SNP" + codec version 8
 const MAX_ITEMS = 0xffff;
 const MAX_STRINGS = 0xffff;
 const SOLDAT_TICKS_PER_SECOND = 60;
@@ -28,6 +28,8 @@ const ANIMATIONS: SoldatAnimationName[] = [
   "proneMove",
   "getUp",
   "throwWeapon",
+  // Append new animation IDs so recorded v7 values retain their numbering.
+  "punch",
 ];
 const ANIMATION_IDS = new Map(ANIMATIONS.map((animation, index) => [animation, index]));
 const textEncoder = new TextEncoder();

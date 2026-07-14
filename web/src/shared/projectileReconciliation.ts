@@ -23,6 +23,20 @@ export function nextAuthoritativeFireId(
   return requestedFireId > lastFiredClientId ? lastFiredClientId + 1 : undefined;
 }
 
+/**
+ * Keeps predicted weapon cadence on a monotonic clock. Authoritative movement
+ * snapshots may rebuild SimPlayer, but must never rewind the time at which the
+ * client is allowed to mint its next cumulative fire identity.
+ */
+export function schedulePredictedFire(
+  nowMs: number,
+  notBeforeMs: number,
+  fireIntervalSeconds: number,
+): number | undefined {
+  if (nowMs < notBeforeMs) return undefined;
+  return nowMs + Math.max(1 / 60, fireIntervalSeconds) * 1_000;
+}
+
 export function projectileVisualCorrection(
   predicted: Pick<SnapshotProjectile, "x" | "y" | "previousX" | "previousY">,
   authoritative: Pick<SnapshotProjectile, "x" | "y" | "previousX" | "previousY">,

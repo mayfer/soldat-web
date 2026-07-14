@@ -25,6 +25,7 @@ import {
   stepPlayer,
   stepProjectile,
   stepWeaponPickup,
+  thrownWeaponPickupVelocity,
   switchWeapon,
   type SimPlayer,
   type SimProjectile,
@@ -575,7 +576,10 @@ export class GameRoom {
         continue;
       }
       if (pending.ticks <= 0) {
-        if (player.weaponIndex === pending.weaponIndex) this.dropHeldWeapon(player);
+        if (player.weaponIndex === pending.weaponIndex) {
+          const velocity = thrownWeaponPickupVelocity(player);
+          this.dropHeldWeapon(player, velocity.x, velocity.y);
+        }
         this.pendingWeaponDrops.delete(playerId);
         player.bodyAnimation = "stand";
         player.bodyFrame = 1;
@@ -894,10 +898,13 @@ export class GameRoom {
       const controlsEnabled =
         this.tick - (this.lastInputTick.get(player.id) ?? this.tick) <
         CLIENT_STOP_MOVE_TICKS;
+      const equippedWeapon = weaponByIndex(this.weapons, player.weaponIndex);
       if (
         stepPlayer(player, this.map, dt, {
           controlsEnabled,
           gostekAnimations: this.gostekAnimations,
+          usesPunchAnimation:
+            equippedWeapon.name === "Combat Knife" || equippedWeapon.name === "Punch",
         })
       ) {
         this.broadcastEvent({
@@ -922,7 +929,7 @@ export class GameRoom {
         // Cumulative IDs survive dropped/superseded datagrams. Consume them in
         // order so a jump from N to N+2 still acknowledges both predicted
         // shots instead of leaving N+1 as a client-only phantom.
-        const weapon = weaponByIndex(this.weapons, player.weaponIndex);
+        const weapon = equippedWeapon;
         const hadReloadTimer = player.reloadTimer > 0;
         const projectiles = spawnProjectile(
           this.nextProjectileId,
