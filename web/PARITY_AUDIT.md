@@ -50,7 +50,9 @@ and 144 Hz render cadence.
 ### Implemented: movement branches, jumps, prone, rolls, and jets
 
 The invented `-135`/`-120` launch impulses, side boost, and normal displacement
-were removed. Vertical jump now queues `forceY=-0.66` only on Jump frames 9–14;
+were removed. Vertical jump keeps the source's six `forceY=-0.66` impulses but
+intentionally queues them on frames 6–11 instead of 9–14, reducing input-to-lift
+latency by 50 ms without changing gravity, damping, collision, or total impulse;
 side jump queues `forceX=±0.30` and `forceY=-0.30/1.2` only on JumpSide frames
 4–10 (`Control.pas:1777-1898`).
 
@@ -60,6 +62,24 @@ prone, Up+Right, Up+Left, Up, Down, Right, Left, idle
 asymmetry, facing update timing, final animation frames, integer jet drain, and
 global-tick alternating air recharge (`Control.pas:313-388`,
 `Sprites.pas:1136-1144`).
+
+A ground somersault starts only while grounded, with Down plus Left or Right,
+and only from Run, RunBack, Fall, ProneMove, or Prone frame 24 or later. Moving
+with the facing direction selects `Roll`; moving against it selects `RollBack`.
+The same keys from another leg state select crouch-run instead. The airborne
+backflip also uses `RollBack`: Jetpack while `JumpSide` and pressing against the
+facing direction (or both directions), or Jetpack+Up while already in
+`RollBack`. This source branch precedes the positive-fuel jet check
+(`Control.pas:313-324,1621-1729`).
+
+The canonical `skokdolobrot.poa` and `skokdolobrottyl.poa` files contain 34 and
+32 frames respectively and both run at speed 1. `ControlSprite` changes the
+animation when its counter reaches the terminal frame, then `TSprite.Update`
+builds the skeleton, and only afterward calls `DoAnimation`. Consequently the
+synchronized native roll poses visibly use POA phases 1–33 (0.55 seconds) and
+the back-roll/backflip uses phases 1–31 (about 0.517 seconds); frame 34/32 is the
+control-transition sentinel rather than another full roll pose
+(`Control.pas:2028-2075`, `Sprites.pas:489-492,558-589,796-802`).
 
 Native signed-16-bit mouse aim updates, simultaneous left/right history,
 team-0 spawn selection/fallback, immediate sector-boundary respawn, the
@@ -121,6 +141,14 @@ in native order with source pivots, flex, flips, `y+1`, and
 `[SCALE] DefaultScale=4.5` (`Anims.pas`, `Sprites.pas`,
 `GostekGraphics.inc`).
 
+Roll and `RollBack` apply their original POA to both the leg and body halves,
+with source synchronization preventing the two frame counters from drifting.
+All 20 skeleton points therefore take part in the somersault. Native arm-aim
+rewrites are disabled for both animations, preserving the tucked POA arms;
+only the separate subtle head-aim adjustment remains (`Control.pas:1998-2026`,
+`Sprites.pas:558-702`). Golden tests cover a mid-frame pose in each direction,
+the 34/32 source frame counts, and the `RollBack` arm lock.
+
 The full native table has 134 definitions and 44 animations. Remaining work is
 clips and secondary equipment, grenades, complete bow states, jet feet, wounds,
 vest/team variants, hair/headgear/chains/cigar, color channels, 29 currently
@@ -145,8 +173,9 @@ Chainsaw preserve their 3×/2× velocity origin offsets, `CreatePart` starts
 native creation tick before first display. Native velocity-led projectile
 styles render at `BulletPos + BulletVel`, with their bitmap anchored at the
 leading tip and the first two tick bitmaps suppressed (`Bullets.pas:743-835`).
-Snapshot codec v7 carries retained anchors, authoritative weapon slots and
-world pickups, plus stable `fireId`/pellet identities, so prediction
+Snapshot codec v12 carries retained anchors, authoritative weapon slots and
+world pickups, complete current/old two-point knife Thing state, plus stable
+`fireId`/pellet identities, so prediction
 reconciliation never reconstructs weapon phase or guesses projectile identity
 from spatial proximity.
 
@@ -170,40 +199,75 @@ speed 2 and releases when F is lifted or frame 16 is reached
 source velocity-dependent hit multiplier.
 
 Thrown knives use bullet style 13, the seven-second bullet timeout, native
-gravity scale, `BulletParts.EDamping = 0.99`, and the source spinning
-knife/knife2 bitmaps. Damage uses damped impact speed and the native 500/900
-unit HitMultiply reductions. Swept map tests stop thin-wall tunneling and
-truncate the player-hit segment at the first wall. Map or player impact
-converts the projectile into a Combat Knife weapon thing using the owner's
-current velocity and aim kick. Friendly-fire-protected teammates still stop
-the knife without taking damage, and its owner becomes vulnerable after the
-native 20-tick grace period. Held weapons also become things on F/drop or death.
-Things last `GUNRESISTTIME` (20 seconds) and cannot be recovered during their
-first 30 ticks; pickup requires the current weapon to be Punch/NOWEAPON
-(`Things.pas:1668-1676,1897-1936`). These entities and both weapon slots travel
-in the compact snapshot datagram.
+two-stage `Single` gravity (`0.13499999046325684` per tick),
+`BulletParts.EDamping = 0.99`, and the source spinning
+knife/knife2 bitmaps. The 37x9 texture uses the source `DefaultScale=4.5`,
+world pivot `(4,1)`, Gfx rotation sign, and `TimeOutReal / Pi` phase; this
+removes the former leading-edge orbit and oversized sprite. Snapshots carry
+the authoritative retained velocity and remaining timeout, and prediction
+interpolates the creation interval from pre-gravity launch state instead of
+starting a tick ahead. Damage uses damped impact speed and the native 500/900
+unit HitMultiply reductions. The authoritative style-13 tick now preserves the
+source phase order: bounds, sector-local `DetAcc` map samples, colliders, seven
+prioritized Gostek body circles, timeout/degradation, then binary32 Euler. Map
+pickup placement is the sampled point minus the full stored velocity; player
+pickup placement is the tick-start Bullet position. Body collision uses radius
+7 with the stock absolute two-pixel X offset, source endpoint-first line-circle
+semantics, native map-distance ordering, and Combat Knife push. Friendly-fire-
+protected teammates still stop and receive push without health damage, and the
+owner becomes vulnerable on the `TimeOut=399` sweep.
+
+Impact creates the native style-24 Combat Knife Thing with no generic gun-throw
+velocity injection. It clones/swaps `RifleSkeleton18`, retains both current and
+old endpoints, applies the two `Random(100)/100` perturbations, and runs the
+source collision-before-Verlet step with damping `.994`, gravity `.069`, rest
+length `7.2`, and static threshold `.63`. Snapshots carry both endpoints and
+the owner-facing `knife`/`knife2` variant; the client renders from point 1 at
+`Y-3`, scale `1/4.5`, pivot `(0,2)`, and the endpoint angle. Thing snapshots
+are interpolated on the delayed server timeline instead of rotating a centered
+sprite from center velocity. Latest state is continued from both endpoints'
+`Pos` and `OldPos` with the native fixed-tick Verlet solver; sloped collision
+also preserves the second `Single` normal normalization performed by
+`TThing.CheckMapCollision`. Things last `GUNRESISTTIME` (20 seconds), blink
+three ticks off/three on during their final 300 ticks; the
+strict `TimeOut < GUNRESISTTIME - 30` check first permits recovery on Thing
+update 32, and pickup requires Punch/NOWEAPON (`Things.pas:445-466,665-744,
+1006-1033,1098-1127,1307-1446,1602-1676`).
 
 The 1.8 normal and realistic configs both set Combat Knife
-`InheritedVelocity = 0`, even though `Control.pas` supports the term. This port
-deliberately applies a restrained `0.25` player-velocity contribution for the
-stock zero value, capped at 1.5 native units/tick, so movement influences a
-throw without jet speed dominating it. Explicit nonzero weapon-mod values are
-preserved verbatim. This is an intentional feel tune, not a source-parity
-claim (`Weapons.pas:705-722,1090-1107,1300-1314`; `Control.pas:728-736`).
+`InheritedVelocity = 0`, even though `Control.pas` supports the term. Stock
+Soldat therefore inherits zero player velocity. This port intentionally uses a
+minimum inheritance factor of 1 (while retaining mod values above 1), so moving
+throws add the thrower's full world velocity while rest throws remain exact.
+Hand-relative release speed is 4.5–9 native pixels/tick (270–540 px/s). With
+419 Euler moves before timeout, a rest throw's horizontal
+open-air distance is 443.3271484375–886.654296875 pixels in binary32 tests
+(`Weapons.pas:705-722,1090-1107,1300-1314`; `Control.pas:728-736`).
 
-Throw commands use a cumulative `throwId` distinct from firearm `fireId`. The
-predicted and authoritative thrown knife share a reserved identity bit and the
-normal projectile error decay, so superseded input datagrams cannot erase a
-throw or leave duplicate client/server knives. The server retains the original
-knife/aim command until the post-Euler player phase even if a later datagram
-already reports Punch; local extrapolation uses the same drag and terrain-stop
-time as authority. Knife-Only Deathmatch enforces Combat Knife + Punch spawn
+Throw commands use a cumulative `throwId` distinct from firearm `fireId` and
+carry the locally created BulletParts position/velocity sampled at release,
+matching native `ClientBulletSnapshot` rather than rebuilding from a later
+server pose. The owner keeps its exact local style-13 simulation instead of
+tweening toward an echoed trajectory; snapshot presence acknowledges it and a
+reliable owner/fire identity terminates point-blank hits before the projectile
+could appear in a snapshot. Superseded input datagrams therefore cannot erase
+a throw or leave duplicate client/server knives. The server retains the
+original knife/aim command until the post-Euler player phase even if a later
+datagram already reports Punch; both sides apply the source tick-velocity
+adjustment to that captured aim. Roll/RollBack and early Change animation gates
+are enforced. `throwgun.wav` fires once at ThrowWeapon frame 2 rather than at
+release. Knife-Only Deathmatch enforces Combat Knife + Punch spawn
 loadouts, clears old weapon things at round/map boundaries, and otherwise uses
 Deathmatch scoring.
 
 Spread, recoil/bink, special fire restrictions, dual-Eagle placement, exact
-per-style bullet physics/hit logic, and the remaining weapon/body animation
-state are still part of the larger incomplete weapon subsystem.
+physics/hit logic for the other projectile styles, and the remaining
+weapon/body animation state are still part of the larger incomplete weapon
+subsystem. Thrown-knife flight, impact ordering, body hit geometry/push, and
+the two-point dropped-knife lifecycle are source-traced rather than shared with
+those remaining approximations. In particular, `CreateThing` applies the two
+knife endpoint perturbations before `MoveSkeleton(..., False)` copies `Pos` to
+`OldPos`; the perturbations establish orientation without becoming velocity.
 
 ### Implemented subset: HUD, camera, and death
 

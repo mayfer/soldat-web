@@ -19,6 +19,7 @@ export const SOLDAT_ANIMATION_POA_FILES = {
   proneMove: "lezyidzie.poa",
   getUp: "wstaje.poa",
   punch: "bije.poa",
+  throw: "rzuca.poa",
   throwWeapon: "wyrzuca.poa",
 } as const satisfies Record<SoldatAnimationName, string>;
 
@@ -31,7 +32,6 @@ export type UnrepresentedBodyAimMode = "tracksAim" | "throwArmLengths" | "locksA
  */
 export const UNREPRESENTED_NATIVE_BODY_ANIMATIONS = {
   reload: { poaFile: "laduje.poa", aimMode: "locksArms" },
-  throw: { poaFile: "rzuca.poa", aimMode: "throwArmLengths" },
   recoil: { poaFile: "odrzut.poa", aimMode: "tracksAim" },
   smallRecoil: { poaFile: "odrzut2.poa", aimMode: "tracksAim" },
   shotgun: { poaFile: "shotgun.poa", aimMode: "tracksAim" },
@@ -265,7 +265,12 @@ export function composeGostekSkeleton(
 
   applyHeadAim(points, input.aim, input.direction);
   if (!AIM_LOCKED_REDUCED_BODY_ANIMATIONS.has(input.body.animation)) {
-    applyArmAim(points, input.aim);
+    applyArmAim(
+      points,
+      input.aim,
+      input.body.animation === "throw" ? 5 : 7,
+      input.body.animation === "throw" ? 6 : 8,
+    );
   }
 
   return { points, bodyY };
@@ -369,11 +374,16 @@ function applyHeadAim(points: Vec2[], aim: Vec2, direction: -1 | 1): void {
   };
 }
 
-function applyArmAim(points: Vec2[], aim: Vec2): void {
-  const frontArm = scale(normalize(subtract(points[14], aim)), -7);
+function applyArmAim(
+  points: Vec2[],
+  aim: Vec2,
+  frontLength: number,
+  backLength: number,
+): void {
+  const frontArm = scale(normalize(subtract(points[14], aim)), -frontLength);
   points[14] = add(points[15], frontArm);
 
-  const backArm = scale(normalize(subtract(points[18], aim)), -8);
+  const backArm = scale(normalize(subtract(points[18], aim)), -backLength);
   points[18] = add({ x: points[15].x, y: points[15].y - 4 }, backArm);
 }
 

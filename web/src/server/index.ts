@@ -16,6 +16,14 @@ type SocketData = {
 };
 
 const port = Number(Bun.env.PORT ?? 3000);
+const httpsCertFile = Bun.env.HTTPS_CERT_FILE;
+const httpsKeyFile = Bun.env.HTTPS_KEY_FILE;
+if (Boolean(httpsCertFile) !== Boolean(httpsKeyFile)) {
+  throw new Error("HTTPS_CERT_FILE and HTTPS_KEY_FILE must be set together");
+}
+const tls = httpsCertFile && httpsKeyFile
+  ? { cert: Bun.file(httpsCertFile), key: Bun.file(httpsKeyFile) }
+  : undefined;
 const rooms = await RoomRegistry.create();
 const webTransportConfig: WebTransportConfigResponse = await maybeStartWebTransport(rooms, {
   port: Number(Bun.env.WT_PORT ?? 4433),
@@ -31,6 +39,7 @@ const webTransportConfig: WebTransportConfigResponse = await maybeStartWebTransp
 const server = Bun.serve<SocketData>({
   hostname: "0.0.0.0",
   port,
+  tls,
   async fetch(request, server) {
     const url = new URL(request.url);
 
@@ -119,7 +128,7 @@ const server = Bun.serve<SocketData>({
   },
 });
 
-console.info(`Soldat web server listening on http://127.0.0.1:${server.port}`);
+console.info(`Soldat web server listening on ${tls ? "https" : "http"}://127.0.0.1:${server.port}`);
 
 function json(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {

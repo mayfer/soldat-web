@@ -3,6 +3,7 @@ import type { SnapshotProjectile } from "../src/shared/protocol";
 import {
   applyProjectileVisualCorrection,
   decayProjectileVisualCorrection,
+  matchesProjectileTermination,
   nextAuthoritativeFireId,
   projectilePredictionKey,
   projectileVisualCorrection,
@@ -20,6 +21,34 @@ describe("predicted projectile reconciliation", () => {
     expect(
       projectilePredictionKey({ ...authoritative, pelletIndex: 1 }),
     ).not.toBe(projectilePredictionKey(predicted));
+  });
+
+  test("retires a local knife from a reliable pre-snapshot terminal identity", () => {
+    const predicted = projectile({
+      ownerId: "local-owner",
+      fireId: 81,
+      bulletStyle: 13,
+      weaponName: "Combat Knife",
+    });
+    const terminal = {
+      id: 1,
+      kind: "projectileTerminate" as const,
+      x: 20,
+      y: 30,
+      playerId: "local-owner",
+      fireId: 81,
+      bulletStyle: 13,
+    };
+
+    expect(matchesProjectileTermination(predicted, terminal)).toBe(true);
+    expect(matchesProjectileTermination(
+      predicted,
+      { ...terminal, fireId: 82 },
+    )).toBe(false);
+    expect(matchesProjectileTermination(
+      predicted,
+      { ...terminal, playerId: "someone-else" },
+    )).toBe(false);
   });
 
   test("starts on the predicted visual and halves correction smoothly", () => {
@@ -79,6 +108,7 @@ function projectile(overrides: Partial<SnapshotProjectile>): SnapshotProjectile 
     y: 0,
     previousX: -1,
     previousY: 0,
+    timeoutTicks: 420,
     radius: 2,
     weaponIndex: 6,
     weaponName: "M79",

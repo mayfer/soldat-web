@@ -73,6 +73,32 @@ export function isMeleeWeapon(weapon: WeaponDefinition): boolean {
   return weapon.bulletStyle === 6 || weapon.bulletStyle === 11 || weapon.name === "Chainsaw";
 }
 
+/**
+ * NOWEAPON and Combat Knife attack through Control.pas' Punch animation.
+ * Chainsaw shares the knife bullet style, but still uses the ordinary weapon
+ * fire/ammo cadence and must not enter this path.
+ */
+export function usesPunchAttack(
+  weapon: Pick<WeaponDefinition, "name"> | undefined,
+): boolean {
+  return weapon?.name === "Combat Knife" || weapon?.name === "Punch";
+}
+
+/** Ordinary selectable weapons, excluding melee fallback and map/bonus arms. */
+export function isLoadoutPrimaryWeapon(
+  weapon: Pick<WeaponDefinition, "name"> | undefined,
+): boolean {
+  return weapon !== undefined && ![
+    "Combat Knife",
+    "Punch",
+    "Grenade",
+    "Stationary Gun",
+    "Flamer",
+    "Rambo Bow",
+    "Flamed Arrows",
+  ].includes(weapon.name);
+}
+
 function weaponFromSection(
   index: number,
   name: string,

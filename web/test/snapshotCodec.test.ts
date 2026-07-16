@@ -25,8 +25,87 @@ describe("binary snapshot datagrams", () => {
     expect(decodeSnapshotDatagram(encoded)).toEqual(snapshot);
   });
 
+  test("round-trips native thrown-knife timeout and velocity", () => {
+    const snapshot = fixtureSnapshot(1, 1);
+    snapshot.projectiles[0] = {
+      ...snapshot.projectiles[0],
+      timeoutTicks: 347,
+      vx: Math.fround(8.4375) * 60,
+      vy: Math.fround(-2.375) * 60,
+      weaponIndex: 14,
+      weaponName: "Combat Knife",
+      bulletStyle: 13,
+    };
+
+    const decoded = decodeSnapshotDatagram(encodeSnapshotDatagram(snapshot));
+    expect(decoded).toEqual(snapshot);
+    expect(decoded.projectiles[0]).toMatchObject({
+      timeoutTicks: 347,
+      vx: 506.25,
+      vy: -142.5,
+      bulletStyle: 13,
+    });
+  });
+
+  test("round-trips a dropped knife's second skeleton point without changing generic pickups", () => {
+    const snapshot = fixtureSnapshot(1, 0);
+    snapshot.pickups = [
+      {
+        id: 80,
+        weaponIndex: 14,
+        weaponName: "Combat Knife",
+        ammo: 1,
+        x: 128.25,
+        y: -32.5,
+        vx: 7.5,
+        vy: -3.25,
+        ageTicks: 41,
+        oldX: 127.875,
+        oldY: -32.125,
+        point2X: 132.75,
+        point2Y: -26.875,
+        point2OldX: 132.25,
+        point2OldY: -26.5,
+        staticType: false,
+        ownerTeam: 2,
+        flipped: true,
+      },
+      {
+        id: 81,
+        weaponIndex: 2,
+        weaponName: "Ak-74",
+        ammo: 21,
+        x: 92.5,
+        y: 18.25,
+        vx: 0,
+        vy: 1.5,
+        ageTicks: 90,
+      },
+    ];
+
+    const decoded = decodeSnapshotDatagram(encodeSnapshotDatagram(snapshot));
+    expect(decoded.pickups).toEqual(snapshot.pickups);
+  });
+
+  test("rejects a dropped-knife snapshot without its second skeleton point", () => {
+    const snapshot = fixtureSnapshot(1, 0);
+    snapshot.pickups = [{
+      id: 82,
+      weaponIndex: 14,
+      weaponName: "Combat Knife",
+      ammo: 1,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      ageTicks: 31,
+    }];
+
+    expect(() => encodeSnapshotDatagram(snapshot)).toThrow(/current\/old skeleton endpoints/);
+  });
+
   test("keeps a representative four-player firefight below the safe MTU", () => {
-    const snapshot = fixtureSnapshot(4, 10);
+    const snapshot = fixtureSnapshot(4, 8);
     const jsonBytes = new TextEncoder().encode(JSON.stringify(snapshot)).byteLength;
     const encoded = encodeSnapshotDatagram(snapshot);
     expect(jsonBytes).toBeGreaterThan(SAFE_DATAGRAM_PAYLOAD_BYTES);
@@ -124,6 +203,7 @@ function fixturePlayer(index: number): SnapshotPlayer {
     wasJumping: index % 2 !== 0,
     wasRunningLeft: index % 2 === 0,
     proneDirection: index % 2 === 0 ? 1 : -1,
+    grenadeCanThrow: index % 2 === 0,
     weaponIndex: 2,
     primaryWeaponIndex: 2,
     secondaryWeaponIndex: 11,
@@ -139,6 +219,10 @@ function fixturePlayer(index: number): SnapshotPlayer {
     bodyAnimation: "stand",
     bodyFrame: 4,
     bodyFrameTick: 2,
+    poseLegsFrame: 15,
+    poseBodyFrame: 3,
+    poseOffsetX: Math.fround(-1.75 + index),
+    poseOffsetY: Math.fround(2.25 - index),
     retainedPoint15X: Math.fround(108.25 + index),
     retainedPoint15Y: Math.fround(-52.75 + index),
     retainedPoint16X: Math.fround(101.5 + index),
@@ -156,6 +240,7 @@ function fixtureProjectile(index: number, ownerId: string): SnapshotProjectile {
     y: -44.25,
     previousX: 122.25 + index,
     previousY: -44,
+    timeoutTicks: 180,
     radius: 2,
     weaponIndex: 2,
     weaponName: "Ak-74",

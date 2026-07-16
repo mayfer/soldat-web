@@ -4,7 +4,7 @@ import type { GameMode, ObjectiveState } from "../shared/gameModes";
 import type { PmsMap, PmsPolygon, PmsWaypoint } from "../shared/pms";
 import { createEmptyInput, type InputState, type SimPlayer, type SimWeaponPickup } from "../shared/sim";
 import type { WeaponDefinition } from "../shared/weapons";
-import { weaponByIndex } from "../shared/weapons";
+import { usesPunchAttack, weaponByIndex } from "../shared/weapons";
 import { BASE_ROOT } from "./maps";
 
 // AI.pas distance bands. Keeping these values here makes deviations from the
@@ -146,7 +146,12 @@ export function controlBot(player: SimPlayer, brain: BotBrain, context: BotConte
 
   // A fire command is generated only when the authoritative weapon is ready;
   // this avoids building a stale cumulative-shot queue.
-  if (input.fire && player.fireCooldown <= 0 && player.reloadTimer <= 0) input.fireId += 1;
+  if (
+    input.fire &&
+    !usesPunchAttack(weapon) &&
+    player.fireCooldown <= 0 &&
+    player.reloadTimer <= 0
+  ) input.fireId += 1;
   brain.previousX = player.x;
   brain.previousY = player.y;
   return input;

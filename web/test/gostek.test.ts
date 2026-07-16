@@ -49,6 +49,7 @@ describe("source Gostek animation metadata", () => {
       proneMove: "lezyidzie.poa",
       getUp: "wstaje.poa",
       punch: "bije.poa",
+      throw: "rzuca.poa",
       throwWeapon: "wyrzuca.poa",
     });
 
@@ -63,14 +64,14 @@ describe("source Gostek animation metadata", () => {
         name,
       ).toBe(true);
     }
+
+    expect(animations.roll?.frames).toHaveLength(34);
+    expect(animations.rollBack?.frames).toHaveLength(32);
+    expect(animations.throw?.frames).toHaveLength(40);
   });
 
   test("documents every native body-animation gap in the reduced enum", async () => {
-    expect(Object.keys(UNREPRESENTED_NATIVE_BODY_ANIMATIONS)).toHaveLength(28);
-    expect(UNREPRESENTED_NATIVE_BODY_ANIMATIONS.throw).toEqual({
-      poaFile: "rzuca.poa",
-      aimMode: "throwArmLengths",
-    });
+    expect(Object.keys(UNREPRESENTED_NATIVE_BODY_ANIMATIONS)).toHaveLength(27);
     expect(UNREPRESENTED_NATIVE_BODY_ANIMATIONS.reload).toEqual({
       poaFile: "laduje.poa",
       aimMode: "locksArms",
@@ -249,6 +250,22 @@ describe("source Gostek POA composition goldens", () => {
       ],
     },
     {
+      name: "rollBack frame 12 with POA-locked arms",
+      input: poseState("stand", "rollBack", 12, "rollBack", 12),
+      bodyY: 8,
+      points: [
+        [1, 127.160497, -89.961078],
+        [6, 124.807363, -94.935598],
+        [7, 122.836918, -93.297886],
+        [9, 119.51266, -90.116899],
+        [12, 119.48505, -90.213011],
+        [15, 124.379806, -96.428468],
+        [16, 126.45373, -88.425957],
+        [19, 124.950599, -97.790736],
+        [20, 125.482661, -89.479049],
+      ],
+    },
+    {
       name: "prone frame 10",
       input: poseState("prone", "prone", 10, "prone", 10),
       bodyY: -2,
@@ -275,6 +292,25 @@ describe("source Gostek POA composition goldens", () => {
       expectGoldenPose(pose, fixture.bodyY, fixture.points);
     });
   }
+
+  test("keeps rollBack arm endpoints locked to the POA instead of mouse aim", () => {
+    const input = {
+      ...poseState("stand", "rollBack", 12, "rollBack", 12),
+      origin,
+      direction: 1 as const,
+    };
+    const forwardAim = composeGostekSkeleton({ ...input, aim }, animations);
+    const reverseAim = composeGostekSkeleton(
+      { ...input, aim: { x: -500, y: 600 } },
+      animations,
+    );
+
+    // Native Sprites.pas skips both arm-aim rewrites for RollBack. The head
+    // still receives its separate, small aim adjustment.
+    expect(reverseAim.points[14]).toEqual(forwardAim.points[14]); // P15
+    expect(reverseAim.points[18]).toEqual(forwardAim.points[18]); // P19
+    expect(reverseAim.points[11]).not.toEqual(forwardAim.points[11]); // P12
+  });
 
   test("mirrors every composed point around the origin", () => {
     const base = poseState("stand", "run", 16, "stand", 7);

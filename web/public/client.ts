@@ -29,16 +29,39 @@ import {
   DEFAULT_INTERFACE_ASSETS,
   DEFAULT_INTERFACE_ASSET_PATHS,
   createDefaultInterfaceLayout,
+  createDefaultTeamBoxLayout,
   defaultInterfaceBarCrop,
   defaultInterfaceTextureScale,
   type InterfacePoint,
 } from "../src/shared/interfaceLayout";
+import { snapshotMapKitKind } from "../src/shared/kitPickups";
+import {
+  BIG_MESSAGE_FONT_SIZE,
+  BIG_MESSAGE_FONT_STRETCH,
+  BIG_MESSAGE_Y,
+  KILL_CONSOLE_ASSET_PATHS,
+  KILL_CONSOLE_FONT_STRETCH,
+  KILL_CONSOLE_ICON_ALPHA,
+  KILL_CONSOLE_ICON_SCALE,
+  KILL_CONSOLE_TEXT_ALPHA,
+  bigMessageAlpha,
+  createKillPresentationState,
+  layoutKillConsoleRows,
+  recordKillPresentationDeath,
+  sourceColorCss,
+  tickKillPresentation,
+  type KillPresentationDeath,
+  type KillPresentationState,
+} from "../src/shared/killPresentation";
 import { parsePoaAnimation } from "../src/shared/po";
 import {
+  canInterruptSpasReloadForShot,
   decayVisualCorrection,
   interpolateCollisionResolvedPlayerPosition,
+  interruptSpasReloadForShot,
   preserveReconciledVisualPosition,
   recordPendingInput,
+  reconstructReloadState,
   replayUnacknowledgedInputs,
   type VisualCorrection,
 } from "../src/shared/prediction";
@@ -59,19 +82,32 @@ import type {
 } from "../src/shared/protocol";
 import { PROTOCOL_VERSION } from "../src/shared/protocol";
 import { GAME_MODES, MODE_LABELS, defaultScoreLimit, inferredMapModes, objectivePresentationPosition, type GameMode, type RoomSummary, type RoundState } from "../src/shared/gameModes";
+import { soldatSpatialAudioInstructions } from "../src/shared/spatialAudio";
 import {
   decodeSnapshotDatagram,
   isSnapshotDatagram,
 } from "../src/shared/snapshotCodec";
 import {
+  THROWN_KNIFE_PIVOT_X,
+  THROWN_KNIFE_PIVOT_Y,
+  THROWN_KNIFE_TEXTURE_SCALE,
   projectileBitmapVisible,
   projectileRenderGeometry,
   projectileVelocityLed,
-  thrownKnifeRenderPosition,
+  thrownKnifeAuthoritativeRenderState,
+  thrownKnifeCanvasRotation,
+  thrownKnifeCreationRenderState,
 } from "../src/shared/projectileRender";
+import {
+  DROPPED_KNIFE_TEXTURE_SCALE,
+  droppedKnifeRenderGeometry,
+  extrapolateDroppedKnifePickup,
+  weaponPickupBitmapVisible,
+} from "../src/shared/weaponPickupRender";
 import {
   applyProjectileVisualCorrection,
   decayProjectileVisualCorrection,
+  matchesProjectileTermination,
   projectilePredictionKey,
   projectileVisualCorrection,
   schedulePredictedFire,
@@ -87,12 +123,17 @@ import {
 } from "../src/shared/wire";
 import {
   SIM_GRAVITY,
+  SOLDAT_BULLET_GRAVITY_TICK,
   SOLDAT_DEFAULT_HEALTH,
+  beginManualReload,
+  canBeginWeaponThrow,
   createEmptyInput,
   fireOriginForPlayer,
   jetFuelLimitForMap,
   projectileMapCollisionAgeTicks,
   reloadProgressForPlayer,
+  resolveConflictingActionInput,
+  interpolateSoldatAnimationPhase,
   spawnProjectile,
   spawnThrownKnife,
   startReload,
@@ -108,10 +149,19 @@ import {
   weaponGeometry,
 } from "../src/shared/weaponGeometry";
 import {
+  beginPendingWeaponSwitch,
+  emptyWeaponWheelGesture,
+  reconcilePendingWeaponSwitch,
+  updateWeaponWheelGesture,
+  weaponSlotFromKey,
+  type PendingWeaponSwitch,
+} from "../src/shared/weaponInput";
+import {
   fireIntervalSeconds,
   fireSoundForWeapon,
+  isLoadoutPrimaryWeapon,
   reloadSoundForWeapon,
-  reloadSeconds,
+  usesPunchAttack,
   type WeaponDefinition,
 } from "../src/shared/weapons";
 
@@ -119,7 +169,6 @@ const SOLDAT_GAME_HEIGHT = 480;
 const SOLDAT_MIN_FOV = 1.25;
 const SOLDAT_MAX_FOV = 1.78;
 const SOLDAT_TICK_SECONDS = 1 / 60;
-const SOUND_MAXDIST = 750;
 const BACKGROUND_POLYGON_TYPES = new Set([24, 25]);
 const SOLDAT_PROP_PIVOT_X = 0;
 const SOLDAT_PROP_PIVOT_Y = 1;
@@ -140,6 +189,7 @@ const PRELOADED_DRAWABLE_PATHS = [
   ...EXPLOSION_FRAME_PATHS,
   ...GOSTEK_CORE_DRAWABLE_PATHS,
   ...DEFAULT_INTERFACE_ASSET_PATHS,
+  ...KILL_CONSOLE_ASSET_PATHS,
   "/assets/shared/sparks-gfx/explosion/smoke5.png",
   "/assets/shared/sparks-gfx/bigsmoke.png",
   "/assets/shared/sparks-gfx/smoke.png",
@@ -153,6 +203,8 @@ const PRELOADED_DRAWABLE_PATHS = [
   "/assets/shared/weapons-gfx/missile.png",
   "/assets/shared/weapons-gfx/knife.png",
   "/assets/shared/weapons-gfx/knife2.png",
+  "/assets/shared/textures/objects/medikit.png",
+  "/assets/shared/textures/objects/grenadekit.png",
   "/assets/shared/sparks-gfx/blood.png",
   "/assets/shared/sparks-gfx/lilblood.png",
   "/assets/shared/sparks-gfx/splat.png",
@@ -165,13 +217,30 @@ const PRELOADED_SOUND_FILES = [
   "m79-reload.wav",
   "m79-explosion.wav",
   "dist-m79.wav",
+  "grenade-pullout.wav",
   "grenade-throw.wav",
   "grenade-explosion.wav",
   "dist-grenade.wav",
+  "dist-gun1.wav",
+  "dist-gun2.wav",
+  "dist-gun3.wav",
+  "dist-gun4.wav",
   "clustergrenade.wav",
   "cluster-explosion.wav",
+  "capture.wav",
+  "ctf.wav",
+  "infiltmus.wav",
+  "takemedikit.wav",
+  "pickupgun.wav",
+  "regenerate.wav",
+  "playerdeath.wav",
+  "death.wav",
+  "death2.wav",
+  "death3.wav",
   "throwgun.wav",
   "takegun.wav",
+  "jump.wav",
+  "roll.wav",
 ];
 
 const canvasElement = document.querySelector<HTMLCanvasElement>("#game");
@@ -197,6 +266,7 @@ const roomModeElement = document.querySelector<HTMLSelectElement>("#roomMode");
 const shuffleModesElement = document.querySelector<HTMLInputElement>("#shuffleModes");
 const roomMapElement = document.querySelector<HTMLSelectElement>("#roomMap");
 const rotateMapsElement = document.querySelector<HTMLInputElement>("#rotateMaps");
+const roomKitsEnabledElement = document.querySelector<HTMLInputElement>("#roomKitsEnabled");
 const roomScoreLimitElement = document.querySelector<HTMLInputElement>("#roomScoreLimit");
 const roomTimeLimitElement = document.querySelector<HTMLInputElement>("#roomTimeLimit");
 const roomMaxPlayersElement = document.querySelector<HTMLInputElement>("#roomMaxPlayers");
@@ -221,7 +291,7 @@ if (
   || !lobbyElement || !activeRoomsElement || !emptyRoomsElement || !privateRoomsElement
   || !refreshRoomsElement || !createRoomFormElement || !roomNameElement
   || !roomVisibilityElement || !roomModeElement || !shuffleModesElement
-  || !roomMapElement || !rotateMapsElement || !roomScoreLimitElement
+  || !roomMapElement || !rotateMapsElement || !roomKitsEnabledElement || !roomScoreLimitElement
   || !roomTimeLimitElement || !roomMaxPlayersElement || !roomBotCountElement || !lobbyErrorElement
   || !gameModeElement || !roundStatusElement || !leaveRoomElement
 ) {
@@ -251,6 +321,7 @@ const roomMode = roomModeElement;
 const shuffleModes = shuffleModesElement;
 const roomMap = roomMapElement;
 const rotateMaps = rotateMapsElement;
+const roomKitsEnabled = roomKitsEnabledElement;
 const roomScoreLimit = roomScoreLimitElement;
 const roomTimeLimit = roomTimeLimitElement;
 const roomMaxPlayers = roomMaxPlayersElement;
@@ -273,6 +344,14 @@ const sceneryTintCache = new Map<string, HTMLCanvasElement | undefined>();
 const gostekTintCache = new Map<string, HTMLCanvasElement | undefined>();
 let gostekAnimations: GostekAnimationLibrary = {};
 const input: InputState = createEmptyInput();
+const localActionHistory: Pick<
+  SimPlayer,
+  "wasThrowingGrenade" | "wasThrowingWeapon" | "wasReloadingWeapon"
+> = {
+  wasThrowingGrenade: false,
+  wasThrowingWeapon: false,
+  wasReloadingWeapon: false,
+};
 const camera = { x: 0, y: 0 };
 const projection = {
   gameWidth: 640,
@@ -335,8 +414,15 @@ let throwHeldLastTick = false;
 let throwConsumedForHold = false;
 let knifeChargeTicks = 0;
 let pendingThrowCommandSeq = -1;
+let pendingWeaponSwitch: PendingWeaponSwitch | undefined;
 let lastPredictedThrowId = 0;
 let nextPredictedFireAt = 0;
+let lastPredictedMeleeStrikeTick = -1;
+let weaponWheelGesture = emptyWeaponWheelGesture();
+let weaponWheelResetTimer: ReturnType<typeof setTimeout> | undefined;
+let killPresentation: KillPresentationState = createKillPresentationState();
+let killPresentationAccumulator = 0;
+let lastKillPresentationFrameAt = 0;
 
 nameInput.value = playerName;
 
@@ -473,6 +559,7 @@ async function createAndJoinRoom(): Promise<void> {
         timeLimitMinutes: Number(roomTimeLimit.value),
         maxPlayers: Number(roomMaxPlayers.value),
         botCount: Number(roomBotCount.value),
+        kitsEnabled: roomKitsEnabled.checked,
       }),
     });
     if (response.token) rememberPrivateRoom(response.room.id, response.token);
@@ -565,9 +652,9 @@ function bindEvents(): void {
       return;
     }
     keys.add(event.code);
-    const numericWeapon = weaponIndexFromKey(event.code);
-    if (numericWeapon !== undefined) {
-      selectWeapon(numericWeapon);
+    const weaponSlot = weaponSlotFromKey(event.code);
+    if (weaponSlot !== undefined && !event.repeat) {
+      selectOwnedWeaponSlot(weaponSlot);
       event.preventDefault();
     }
     if (event.code === "KeyQ" && !event.repeat) {
@@ -608,7 +695,23 @@ function bindEvents(): void {
     if (weapons.length === 0) {
       return;
     }
-    switchOwnedWeapon();
+    const result = updateWeaponWheelGesture(
+      weaponWheelGesture,
+      event.deltaY,
+      event.deltaMode,
+      Math.max(1, canvasHeight),
+    );
+    weaponWheelGesture = result.gesture;
+    if (weaponWheelResetTimer !== undefined) {
+      clearTimeout(weaponWheelResetTimer);
+    }
+    weaponWheelResetTimer = setTimeout(() => {
+      weaponWheelGesture = emptyWeaponWheelGesture();
+      weaponWheelResetTimer = undefined;
+    }, 180);
+    if (result.shouldSwitch) {
+      switchOwnedWeapon();
+    }
     event.preventDefault();
   });
   mapSelect.disabled = true;
@@ -619,10 +722,10 @@ function bindEvents(): void {
     net?.send({ type: "hello", protocol: PROTOCOL_VERSION, name: playerName, roomId: selectedRoomId, ...(selectedRoomToken ? { roomToken: selectedRoomToken } : {}) });
   });
   weaponSelect.addEventListener("change", () => {
-    selectWeapon(Number(weaponSelect.value));
+    selectWeaponFromMenu(Number(weaponSelect.value));
   });
   teamSelect.addEventListener("change", () => {
-    net?.send({ type: "team", team: Number(teamSelect.value) as 1 | 2 | 3 | 4 });
+    net?.send({ type: "team", team: Number(teamSelect.value) as 0 | 1 | 2 | 3 | 4 });
   });
   refreshRooms.addEventListener("click", () => void refreshLobby());
   createRoomForm.addEventListener("submit", (event) => {
@@ -641,6 +744,9 @@ function bindEvents(): void {
 function setConfigPanelOpen(open: boolean): void {
   configPanelOpen = open;
   configPanel.hidden = !open;
+  if (!open && document.activeElement instanceof HTMLElement && configPanel.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
   if (open) {
     keys.clear();
     mouse.down = false;
@@ -694,9 +800,15 @@ function sendInput(): void {
   updateMouseWorld();
   input.seq += 1;
   updateInputFromControls();
-  processThrowControlTick();
+  const rawThrowWeapon = input.throwWeapon;
+  const resolvedActions = resolveConflictingActionInput(localActionHistory, input);
+  input.grenade = resolvedActions.grenade;
+  input.throwWeapon = resolvedActions.throwWeapon;
+  input.reload = resolvedActions.reload;
+  processThrowControlTick(rawThrowWeapon);
   const sample = { ...input };
   predictLocalPlayer(sample);
+  predictLocalReload();
   predictLocalFire();
   predictLocalThrow(sample);
   // fireId is cumulative, so a newer datagram superseding the firing packet
@@ -721,34 +833,48 @@ function updateInputFromControls(): void {
   input.prone = keys.has("KeyX");
   input.jet = keys.has("ShiftLeft") || keys.has("ShiftRight") || mouse.rightDown;
   input.fire = mouse.down;
+  input.grenade = keys.has("KeyE");
+  input.reload = keys.has("KeyR");
   input.throwWeapon = keys.has("KeyF");
   input.weaponIndex = selectedWeaponIndex;
   input.aimX = mouse.worldX;
   input.aimY = mouse.worldY;
 }
 
-function processThrowControlTick(): void {
+function processThrowControlTick(rawThrowWeapon: boolean): void {
   const held = input.throwWeapon;
   const weapon = weapons[selectedWeaponIndex];
   if (held && !throwHeldLastTick) {
     throwConsumedForHold = false;
     knifeChargeTicks = 0;
-    if (weapon?.name !== "Combat Knife") {
-      completeThrowCommand(0);
-    } else if (localPredicted) {
-      localPredicted.bodyAnimation = "throwWeapon";
-      localPredicted.bodyFrame = 1;
-      localPredicted.bodyFrameTick = 0;
-      localPredicted.bodyAnimationSpeed = 2;
-    }
   }
-  if (held && weapon?.name === "Combat Knife" && !throwConsumedForHold) {
+  const canStart = held &&
+    !throwConsumedForHold &&
+    weapon !== undefined &&
+    localPredicted !== undefined &&
+    localPredicted.bodyAnimation !== "throwWeapon" &&
+    canBeginWeaponThrow(localPredicted, weapon.name);
+  if (canStart && localPredicted && weapon) {
+    localPredicted.bodyAnimation = "throwWeapon";
+    localPredicted.bodyFrame = 1;
+    localPredicted.bodyFrameTick = 0;
+    localPredicted.bodyAnimationSpeed = weapon.name === "Combat Knife" ? 2 : 1;
+    if (weapon.name !== "Combat Knife") completeThrowCommand(0);
+  }
+  const activeKnifeThrow = weapon?.name === "Combat Knife" &&
+    localPredicted?.bodyAnimation === "throwWeapon";
+  if (held && activeKnifeThrow && !throwConsumedForHold) {
     // Native Control observes frame 16 one tick after DoAnimation advances
     // into it. Hold the completed 30-tick charge until that following tick.
     if (knifeChargeTicks >= 30) completeThrowCommand(knifeChargeTicks);
     else knifeChargeTicks += 1;
   }
-  if (!held && throwHeldLastTick && !throwConsumedForHold && weapon?.name === "Combat Knife") {
+  if (
+    !rawThrowWeapon &&
+    throwHeldLastTick &&
+    !throwConsumedForHold &&
+    activeKnifeThrow
+  ) {
     completeThrowCommand(knifeChargeTicks);
   }
   if (!held) {
@@ -766,19 +892,33 @@ function completeThrowCommand(chargeTicks: number): void {
   throwConsumedForHold = true;
 }
 
+function clearPendingThrowReleaseState(): void {
+  delete input.throwLaunchX;
+  delete input.throwLaunchY;
+  delete input.throwVelocityX;
+  delete input.throwVelocityY;
+}
+
 function handleServerMessage(message: ServerMessage): void {
   switch (message.type) {
     case "welcome":
       localId = message.id;
+      resetKillPresentation();
       input.fireId = 0;
       input.throwId = 0;
       input.throwChargeTicks = 0;
+      localActionHistory.wasThrowingGrenade = false;
+      localActionHistory.wasThrowingWeapon = false;
+      localActionHistory.wasReloadingWeapon = false;
+      clearPendingThrowReleaseState();
       throwHeldLastTick = false;
       throwConsumedForHold = false;
       knifeChargeTicks = 0;
       pendingThrowCommandSeq = -1;
+      pendingWeaponSwitch = undefined;
       lastPredictedThrowId = 0;
       nextPredictedFireAt = 0;
+      lastPredictedMeleeStrikeTick = -1;
       localProjectileEffects.length = 0;
       projectileFirstSeenAt.clear();
       localPredicted = undefined;
@@ -795,6 +935,7 @@ function handleServerMessage(message: ServerMessage): void {
       break;
     case "mapChanged":
       if (message.map !== selectedMap) {
+        resetKillPresentation();
         localPredicted = undefined;
         nextPredictedFireAt = 0;
         pendingInputs = [];
@@ -813,11 +954,19 @@ function handleServerMessage(message: ServerMessage): void {
       snapshots.projectiles = message.projectiles;
       snapshots.pickups = message.pickups;
       roundState = message.round;
-      const localTeam = message.players.find((player) => player.id === localId)?.team;
-      if (localTeam) teamSelect.value = String(localTeam);
+      const localTeam = message.players.find((player) => player.id === localId)?.team ?? 0;
+      teamSelect.value = String(localTeam);
       const fourTeams = message.round.mode === "teammatch";
-      for (const option of [...teamSelect.options]) option.hidden = !fourTeams && Number(option.value) > 2;
-      teamSelect.disabled = !["teammatch", "ctf", "infiltration", "htf"].includes(message.round.mode);
+      const objectiveTeams = ["ctf", "infiltration", "htf"].includes(message.round.mode);
+      for (const option of [...teamSelect.options]) {
+        const team = Number(option.value);
+        option.hidden = fourTeams
+          ? team === 0
+          : objectiveTeams
+            ? team === 0 || team > 2
+            : false;
+      }
+      teamSelect.disabled = false;
       gameModeLabel.textContent = message.round.modeLabel;
       const seconds = Math.max(0, Math.ceil(message.round.ticksRemaining / 60));
       roundStatusLabel.textContent = message.round.phase === "intermission"
@@ -825,10 +974,12 @@ function handleServerMessage(message: ServerMessage): void {
         : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}${message.round.teamScores[1] || message.round.teamScores[2] ? ` · ${message.round.teamScores[1]}–${message.round.teamScores[2]}` : ""}`;
       serverClockOffsetMs += (message.serverTime - Date.now() - serverClockOffsetMs) * 0.08;
       snapshotHistory.push({
+        tick: message.tick,
         receivedAt: Date.now(),
         serverTime: message.serverTime,
         players: message.players,
         projectiles: message.projectiles,
+        pickups: message.pickups,
       });
       while (snapshotHistory.length > 24) {
         snapshotHistory.shift();
@@ -848,13 +999,25 @@ function handleServerMessage(message: ServerMessage): void {
 }
 
 function handleGameEvent(event: ServerGameEvent): void {
+  if (event.kind === "projectileTerminate") {
+    for (let index = localProjectileEffects.length - 1; index >= 0; index -= 1) {
+      if (matchesProjectileTermination(localProjectileEffects[index], event)) {
+        localProjectileEffects.splice(index, 1);
+      }
+    }
+    return;
+  }
   const predicted = consumePredictedLocalEvent(event);
-  if (!predicted) {
-    audio.play(soundForDistance(event.sound, event.x, event.y), spatialVolume(event.x, event.y));
+  if (!predicted && event.sound) {
+    playGameEventSound(event);
   }
   switch (event.kind) {
     case "fire":
-      if (!predicted) {
+      if (
+        !predicted &&
+        event.weaponName !== "Combat Knife" &&
+        event.weaponName !== "Punch"
+      ) {
         addMuzzleFlash(event);
         addShell(event);
       }
@@ -870,6 +1033,10 @@ function handleGameEvent(event: ServerGameEvent): void {
       });
       break;
     case "death":
+      recordDeathPresentation(event);
+      if ((event.targetId ?? event.playerId) === localId) {
+        audio.play("playerdeath.wav");
+      }
       emitBloodSplatters(event.x, event.y, event.impactVX, event.impactVY, 28);
       addVisualEffect({
         kind: "blood",
@@ -878,6 +1045,20 @@ function handleGameEvent(event: ServerGameEvent): void {
         bornAt: Date.now(),
         duration: 620,
       });
+      break;
+    case "objectivePickup":
+    case "objectiveReturn":
+    case "objectiveCapture":
+      recordObjectivePresentation(event);
+      if (event.kind === "objectiveCapture") {
+        addVisualEffect({
+          kind: "spawn",
+          x: event.x,
+          y: event.y,
+          bornAt: Date.now(),
+          duration: 520,
+        });
+      }
       break;
     case "explosion":
       emitExplosionDebris(event.x, event.y);
@@ -898,6 +1079,130 @@ function handleGameEvent(event: ServerGameEvent): void {
         duration: 420,
       });
       break;
+  }
+}
+
+function playGameEventSound(event: ServerGameEvent): void {
+  if (!event.sound) return;
+  const sound = event.kind === "death" && event.sound === "death.wav"
+    ? ["death.wav", "death2.wav", "death3.wav"][Math.floor(Math.random() * 3)]!
+    : event.sound;
+  if (event.soundGlobal) {
+    audio.play(sound);
+    return;
+  }
+  const authoritativeLocal = snapshots.players.find((player) => player.id === localId);
+  const listener = localPredicted ?? authoritativeLocal ?? camera;
+  for (const instruction of soldatSpatialAudioInstructions(
+    sound,
+    listener,
+    { x: event.x, y: event.y },
+    // The original cvar is optional; enabling it preserves near audio and
+    // adds the native distant battle layer out to 1,500 world units.
+    { battleEffects: true },
+  )) {
+    audio.play(instruction.file, instruction.volume, instruction.pan);
+  }
+}
+
+function recordObjectivePresentation(event: ServerGameEvent): void {
+  const objective = event.objectiveKind === "yellow"
+    ? "Yellow Flag"
+    : event.objectiveKind === "bow"
+      ? "Rambo Bow"
+      : `${event.objectiveKind === "bravo" ? "Bravo" : "Alpha"} Flag`;
+  const text = event.message ?? (
+    event.kind === "objectivePickup"
+      ? `${event.playerName ?? "A player"} got the ${objective}`
+      : `${objective} returned`
+  );
+  const team = event.team ?? event.playerTeam ?? 0;
+  const color = team === 1
+    ? 0xffea3530
+    : team === 2
+      ? 0xff356bea
+      : 0xfff0e86a;
+  killPresentation = {
+    ...killPresentation,
+    bigMessage: {
+      text,
+      color,
+      remainingTicks: event.kind === "objectiveCapture" ? 7 * 60 : 6 * 60,
+    },
+  };
+}
+
+function recordDeathPresentation(event: ServerGameEvent): void {
+  const victimId = event.targetId ?? event.playerId;
+  if (!victimId) {
+    return;
+  }
+  const killerId = event.playerId ?? victimId;
+  const killer = presentationPlayer(killerId);
+  const victim = presentationPlayer(victimId);
+  const death: KillPresentationDeath = {
+    killerId,
+    victimId,
+    killerName: presentationPlayerName(event.playerName, killer, killerId),
+    victimName: presentationPlayerName(event.targetName, victim, victimId),
+    killerKills:
+      typeof event.playerScore === "number" && Number.isFinite(event.playerScore)
+        ? Math.trunc(event.playerScore)
+        : killer?.kills ?? 0,
+    killerTeam: event.playerTeam ?? killer?.team ?? 0,
+    victimTeam: event.targetTeam ?? victim?.team ?? 0,
+    weaponIndex: event.weaponIndex ?? killer?.weaponIndex,
+    weaponName: event.weaponName ?? killer?.weaponName,
+    bulletStyle: event.bulletStyle,
+  };
+  killPresentation = recordKillPresentationDeath(
+    killPresentation,
+    death,
+    localId,
+  );
+}
+
+function presentationPlayer(id: string): SnapshotPlayer | undefined {
+  return snapshots.players.find((player) => player.id === id) ??
+    snapshotHistory.at(-1)?.players.find((player) => player.id === id);
+}
+
+function presentationPlayerName(
+  eventName: string | undefined,
+  snapshot: SnapshotPlayer | undefined,
+  id: string,
+): string {
+  const name = eventName?.trim();
+  if (name) {
+    return name;
+  }
+  return snapshot?.name ?? (id === localId ? playerName : id);
+}
+
+function resetKillPresentation(): void {
+  killPresentation = createKillPresentationState();
+  killPresentationAccumulator = 0;
+  lastKillPresentationFrameAt = performance.now();
+}
+
+function advanceKillPresentation(now: number): void {
+  if (now <= 0) {
+    return;
+  }
+  if (lastKillPresentationFrameAt <= 0 || now < lastKillPresentationFrameAt) {
+    lastKillPresentationFrameAt = now;
+    return;
+  }
+  // Run the presentation on whole Soldat ticks while remaining independent of
+  // RAF refresh rate. Bound a suspended tab's catch-up work like player render
+  // interpolation does; active 60/120/144 Hz rendering remains tick-identical.
+  const elapsed = Math.min((now - lastKillPresentationFrameAt) / 1000, 0.25);
+  lastKillPresentationFrameAt = now;
+  killPresentationAccumulator += elapsed;
+  const ticks = Math.floor(killPresentationAccumulator / SOLDAT_TICK_SECONDS);
+  killPresentationAccumulator -= ticks * SOLDAT_TICK_SECONDS;
+  for (let tick = 0; tick < ticks; tick += 1) {
+    killPresentation = tickKillPresentation(killPresentation);
   }
 }
 
@@ -1010,6 +1315,7 @@ function emitFootDust(player: SnapshotPlayer, facing: number): void {
 function draw(now = 0): void {
   requestAnimationFrame(draw);
   updateFps(now);
+  advanceKillPresentation(now);
   if (!map) {
     context.clearRect(0, 0, canvasWidth, canvasHeight);
     return;
@@ -1025,6 +1331,7 @@ function draw(now = 0): void {
   const authoritativeProjectiles = renderProjectiles();
   const localProjectiles = renderLocalProjectileEffects();
   const projectiles = [...authoritativeProjectiles, ...localProjectiles];
+  const pickups = interpolateWeaponPickups();
   const local = players.find((player) => player.id === localId);
   if (local) {
     updateCamera(local, simulationDt);
@@ -1039,7 +1346,7 @@ function draw(now = 0): void {
   drawStaticMapLayer(map, 0, viewBounds);
   drawShells(viewBounds);
   drawProjectiles(projectiles, viewBounds);
-  drawWeaponPickups(snapshots.pickups, viewBounds);
+  drawWeaponPickups(pickups, viewBounds);
   drawObjectives(players, viewBounds);
   drawJetTrails(viewBounds);
   drawPlayers(players, viewBounds);
@@ -1048,6 +1355,7 @@ function draw(now = 0): void {
   drawStaticMapLayer(map, 1, viewBounds);
   context.restore();
   drawDefaultInterface(local);
+  drawKillPresentation();
 }
 
 function drawObjectives(players: SnapshotPlayer[], viewBounds: Bounds): void {
@@ -1084,9 +1392,43 @@ function drawObjectives(players: SnapshotPlayer[], viewBounds: Bounds): void {
 
 function drawWeaponPickups(pickups: SnapshotWeaponPickup[], viewBounds: Bounds): void {
   for (const pickup of pickups) {
+    const kitKind = snapshotMapKitKind(pickup.weaponIndex, pickup.weaponName);
+    if (kitKind) {
+      if (!pointInBounds(pickup.x, pickup.y, viewBounds, 28)) continue;
+      const kit = drawableFor(
+        kitKind === "medical"
+          ? "/assets/shared/textures/objects/medikit.png"
+          : "/assets/shared/textures/objects/grenadekit.png",
+      );
+      if (kit) {
+        // BoxSkeleton loads kit.po at 2.15: its native quad is 10.75 × 8.6.
+        context.drawImage(kit, pickup.x, pickup.y, 10.75, 8.6);
+      }
+      continue;
+    }
+    if (!weaponPickupBitmapVisible(pickup.ageTicks)) continue;
     if (!pointInBounds(pickup.x, pickup.y, viewBounds, 48)) continue;
-    const sprite = weaponSprite(pickup.weaponName);
+    const sprite = weaponSprite(pickup.weaponName, pickup.flipped === true);
+    const knifeGeometry = droppedKnifeRenderGeometry(pickup);
     context.save();
+    if (sprite && knifeGeometry) {
+      const width = drawableWidth(sprite) * DROPPED_KNIFE_TEXTURE_SCALE;
+      const height = drawableHeight(sprite) * DROPPED_KNIFE_TEXTURE_SCALE;
+      context.translate(
+        knifeGeometry.drawX + knifeGeometry.pivotX,
+        knifeGeometry.drawY + knifeGeometry.pivotY,
+      );
+      context.rotate(knifeGeometry.rotation);
+      context.drawImage(
+        sprite,
+        -knifeGeometry.pivotX,
+        -knifeGeometry.pivotY,
+        width,
+        height,
+      );
+      context.restore();
+      continue;
+    }
     context.translate(pickup.x, pickup.y);
     const moving = Math.hypot(pickup.vx, pickup.vy) > 0.1;
     context.rotate(moving ? Math.atan2(pickup.vy, pickup.vx) : pickup.ageTicks * 0.045);
@@ -1151,6 +1493,7 @@ function drawDefaultInterface(player: SnapshotPlayer | undefined): void {
     layout.jetBar,
     player.jetFuel / Math.max(1, jetFuelLimitForMap(map)),
   );
+  drawTeamScoreInterface();
 
   if (player.health > 0) {
     drawDefaultInterfaceText(
@@ -1174,6 +1517,188 @@ function drawDefaultInterface(player: SnapshotPlayer | undefined): void {
     drawDefaultInterfaceCursor();
   }
   context.restore();
+}
+
+function drawTeamScoreInterface(): void {
+  if (
+    !roundState ||
+    !["ctf", "infiltration", "htf", "teammatch"].includes(roundState.mode)
+  ) return;
+
+  const teamCount = roundState.mode === "teammatch" ? 4 : 2;
+  const layout = createDefaultTeamBoxLayout(
+    projection.gameWidth,
+    teamCount,
+  );
+  const background = drawableFor(DEFAULT_INTERFACE_ASSETS.back);
+  if (background) {
+    context.save();
+    context.globalAlpha = (200 * 0.56) / 255;
+    context.drawImage(
+      background,
+      layout.background.x,
+      layout.background.y,
+      layout.background.width,
+      layout.background.height,
+    );
+    context.restore();
+  }
+
+  const colors = ["", "rgb(210, 15, 5)", "rgb(5, 15, 210)", "rgb(210, 210, 5)", "rgb(5, 210, 5)"];
+  const teams = Array.from({ length: teamCount }, (_, index) => index + 1)
+    .sort((left, right) =>
+      roundState!.teamScores[right]! - roundState!.teamScores[left]! || left - right
+    );
+  for (let row = 0; row < teams.length; row += 1) {
+    const team = teams[row]!;
+    drawDefaultInterfaceText(
+      String(roundState.teamScores[team] ?? 0),
+      layout.scoreRows[row]!,
+      colors[team]!,
+      "left",
+    );
+  }
+
+  if (roundState.mode === "ctf") {
+    const alpha = roundState.objectives.find((objective) => objective.kind === "alpha");
+    const bravo = roundState.objectives.find((objective) => objective.kind === "bravo");
+    if (alpha && alpha.status !== "base") {
+      drawTintedNoFlag(layout.alphaFlagAway, "#ff0000");
+    }
+    if (bravo && bravo.status !== "base") {
+      drawTintedNoFlag(layout.bravoFlagAway, "#0000ff");
+    }
+  } else if (roundState.mode === "infiltration") {
+    const bravo = roundState.objectives.find((objective) => objective.kind === "bravo");
+    if (bravo && bravo.status !== "base") {
+      drawTintedNoFlag(layout.centeredFlag, "#0000ff");
+    }
+  } else if (roundState.mode === "htf") {
+    const flag = roundState.objectives.find((objective) => objective.kind === "yellow");
+    const carrier = flag?.carrierId
+      ? snapshots.players.find((player) => player.id === flag.carrierId)
+      : undefined;
+    if (flag?.status === "carried" && carrier) {
+      drawTintedNoFlag(layout.centeredFlag, carrier.team === 1 ? "#ff0000" : "#0000ff");
+    }
+  }
+}
+
+function drawTintedNoFlag(point: InterfacePoint, color: string): void {
+  const sprite = drawableFor(DEFAULT_INTERFACE_ASSETS.noFlag);
+  if (!sprite) return;
+  const size = 16;
+  const tinted = document.createElement("canvas");
+  tinted.width = size;
+  tinted.height = size;
+  const tintedContext = tinted.getContext("2d");
+  if (!tintedContext) return;
+  tintedContext.imageSmoothingEnabled = false;
+  tintedContext.drawImage(sprite, 0, 0, size, size);
+  tintedContext.globalCompositeOperation = "source-in";
+  tintedContext.fillStyle = color;
+  tintedContext.fillRect(0, 0, size, size);
+  context.drawImage(tinted, point.x, point.y, size, size);
+}
+
+function drawKillPresentation(): void {
+  const rows = layoutKillConsoleRows(
+    killPresentation.rows,
+    projection.gameWidth,
+  );
+  if (rows.length === 0 && !killPresentation.bigMessage) {
+    return;
+  }
+
+  context.save();
+  context.translate(projection.offsetX, projection.offsetY);
+  context.scale(projection.scale, projection.scale);
+  context.imageSmoothingEnabled = false;
+
+  const message = killPresentation.bigMessage;
+  const messageAlpha = bigMessageAlpha(message);
+  if (message && messageAlpha > 0) {
+    context.save();
+    context.font = `${BIG_MESSAGE_FONT_SIZE}px "Soldat Interface", sans-serif`;
+    const stretchedWidth =
+      context.measureText(message.text).width * BIG_MESSAGE_FONT_STRETCH;
+    const fit = Math.min(
+      1,
+      (projection.gameWidth * 0.7) / Math.max(1, stretchedWidth),
+    );
+    const scaleX = BIG_MESSAGE_FONT_STRETCH * fit;
+    context.translate(projection.gameWidth / 2, BIG_MESSAGE_Y);
+    context.scale(scaleX, fit);
+    context.textAlign = "center";
+    context.textBaseline = "alphabetic";
+
+    // GfxTextShadow is an independently colored pass in the source. Drawing
+    // it separately avoids Canvas globalAlpha also dimming the shadow.
+    const shadowAlpha = Math.trunc(
+      Math.pow(messageAlpha / 255, 4) * messageAlpha,
+    );
+    context.fillStyle = sourceColorWithAlpha(0, shadowAlpha);
+    context.fillText(
+      message.text,
+      1 / Math.max(Number.EPSILON, scaleX),
+      1 / Math.max(Number.EPSILON, fit),
+    );
+    context.fillStyle = sourceColorWithAlpha(message.color, messageAlpha);
+    context.fillText(message.text, 0, 0);
+    context.restore();
+  }
+
+  // The source renders every weapon sprite pass before the console's text
+  // pass, so preserve that ordering when rows overlap tightly.
+  for (const row of rows) {
+    if (!row.iconPath) {
+      continue;
+    }
+    const icon = drawableFor(row.iconPath);
+    if (!icon) {
+      continue;
+    }
+    context.save();
+    context.globalAlpha = KILL_CONSOLE_ICON_ALPHA / 255;
+    context.drawImage(
+      icon,
+      row.iconX,
+      row.iconY,
+      drawableWidth(icon) * KILL_CONSOLE_ICON_SCALE,
+      drawableHeight(icon) * KILL_CONSOLE_ICON_SCALE,
+    );
+    context.restore();
+  }
+
+  for (const row of rows) {
+    context.save();
+    context.translate(row.textRightX, row.textY);
+    context.scale(KILL_CONSOLE_FONT_STRETCH, 1);
+    context.font = `${row.fontSize}px "Soldat Interface", sans-serif`;
+    context.textAlign = "right";
+    context.textBaseline = "top";
+    context.fillStyle = "#000000";
+    context.fillText(
+      row.text,
+      1 / KILL_CONSOLE_FONT_STRETCH,
+      1,
+    );
+    context.fillStyle = sourceColorWithAlpha(
+      row.color,
+      KILL_CONSOLE_TEXT_ALPHA,
+    );
+    context.fillText(row.text, 0, 0);
+    context.restore();
+  }
+
+  context.restore();
+}
+
+function sourceColorWithAlpha(color: number, alpha: number): string {
+  const byteAlpha = clamp(Math.trunc(alpha), 0, 255)
+    .toString(16)
+    .padStart(2, "0");
+  return `${sourceColorCss(color)}${byteAlpha}`;
 }
 
 function drawDefaultInterfaceSprite(
@@ -1740,7 +2265,7 @@ function drawProjectiles(projectiles: RenderProjectile[], viewBounds: Bounds): v
     if (!pointInBounds(geometry.headX, geometry.headY, viewBounds, 96)) {
       continue;
     }
-    const sprite = projectileSprite(projectile);
+    const sprite = projectileSprite(projectile, geometry.velocityX);
     const speedLine = Math.max(5, geometry.speedPerTick);
     drawProjectileTrail(
       projectile,
@@ -1751,19 +2276,41 @@ function drawProjectiles(projectiles: RenderProjectile[], viewBounds: Bounds): v
     );
     if (sprite) {
       context.save();
-      context.translate(geometry.headX, geometry.headY);
-      const thrownKnifeRotation = ((420 - projectileVisualAgeTicks(projectile)) / Math.PI) *
-        (projectile.x >= projectile.previousX ? 1 : -1);
-      context.rotate(projectile.bulletStyle === 13 ? thrownKnifeRotation : geometry.angle);
-      const scale = projectile.bulletStyle === 13 ? 0.33
-        : projectile.bulletStyle === 4 || projectile.bulletStyle === 12 ? 0.34 : 0.22;
-      const width = drawableWidth(sprite) * scale;
-      const height = drawableHeight(sprite) * scale;
-      // Native velocity-led sprites are anchored at the leading tip. Their
-      // bitmap body extends backward along the shot instead of straddling the
-      // physics position.
-      const anchorX = projectileVelocityLed(projectile.bulletStyle) ? -width : -width / 2;
-      context.drawImage(sprite, anchorX, -height / 2, width, height);
+      if (projectile.bulletStyle === 13) {
+        // Bullets.pas supplies pivot (4,1), not a scale. Gfx.pas applies the
+        // stock 1/4.5 texture scale before rotating around that world pivot.
+        const width = drawableWidth(sprite) * THROWN_KNIFE_TEXTURE_SCALE;
+        const height = drawableHeight(sprite) * THROWN_KNIFE_TEXTURE_SCALE;
+        context.translate(
+          geometry.headX + THROWN_KNIFE_PIVOT_X,
+          geometry.headY + THROWN_KNIFE_PIVOT_Y,
+        );
+        context.rotate(
+          thrownKnifeCanvasRotation(projectile.timeoutTicks, geometry.velocityX),
+        );
+        context.drawImage(
+          sprite,
+          -THROWN_KNIFE_PIVOT_X,
+          -THROWN_KNIFE_PIVOT_Y,
+          width,
+          height,
+        );
+      } else {
+        context.translate(geometry.headX, geometry.headY);
+        context.rotate(geometry.angle);
+        const scale = projectile.bulletStyle === 4 || projectile.bulletStyle === 12
+          ? 0.34
+          : 0.22;
+        const width = drawableWidth(sprite) * scale;
+        const height = drawableHeight(sprite) * scale;
+        // Native velocity-led sprites are anchored at the leading tip. Their
+        // bitmap body extends backward along the shot instead of straddling
+        // the physics position.
+        const anchorX = projectileVelocityLed(projectile.bulletStyle)
+          ? -width
+          : -width / 2;
+        context.drawImage(sprite, anchorX, -height / 2, width, height);
+      }
       context.restore();
     } else {
       context.lineWidth = Math.max(2, projectile.radius * 1.4) / projection.scale;
@@ -1965,22 +2512,41 @@ function renderPlayers(now: number, dt: number): SnapshotPlayer[] {
 }
 
 function renderProjectiles(): RenderProjectile[] {
-  const remote = interpolateRemoteProjectiles();
+  const remote = interpolateRemoteProjectiles().filter(
+    (projectile) => !projectile.terrainTerminated,
+  );
   const latestFrame = snapshotHistory.at(-1);
   const localAuthoritative = snapshots.projectiles
     .filter((projectile) => projectile.ownerId === localId)
-    .map((projectile) => extrapolateLatestProjectile(projectile, latestFrame?.serverTime));
+    .map((projectile) => extrapolateLatestProjectile(projectile, latestFrame?.serverTime))
+    .filter((projectile) => !projectile.terrainTerminated);
   return reconcileAuthoritativeProjectiles([...remote, ...localAuthoritative]);
 }
 
-function interpolateRemoteProjectiles(): SnapshotProjectile[] {
-  if (snapshotHistory.length < 2) {
+function interpolateRemoteProjectiles(): RenderProjectile[] {
+  const targetTime = Date.now() + serverClockOffsetMs - INTERPOLATION_DELAY_MS;
+  if (snapshotHistory.length === 0) {
     return snapshots.projectiles.filter((projectile) => projectile.ownerId !== localId);
   }
-  const targetTime = Date.now() + serverClockOffsetMs - INTERPOLATION_DELAY_MS;
+  if (snapshotHistory.length < 2) {
+    const frame = snapshotHistory[0];
+    return frame.projectiles
+      .filter((projectile) => projectile.ownerId !== localId)
+      .map((projectile) =>
+        extrapolateLatestProjectile(projectile, frame.serverTime, targetTime));
+  }
   const afterIndex = snapshotHistory.findIndex((frame) => frame.serverTime >= targetTime);
-  if (afterIndex <= 0) {
-    return snapshots.projectiles.filter((projectile) => projectile.ownerId !== localId);
+  if (afterIndex === 0) {
+    return snapshotHistory[0].projectiles.filter(
+      (projectile) => projectile.ownerId !== localId,
+    );
+  }
+  if (afterIndex === -1) {
+    const frame = snapshotHistory.at(-1)!;
+    return frame.projectiles
+      .filter((projectile) => projectile.ownerId !== localId)
+      .map((projectile) =>
+        extrapolateLatestProjectile(projectile, frame.serverTime, targetTime));
   }
   const before = snapshotHistory[afterIndex - 1];
   const after = snapshotHistory[afterIndex];
@@ -1998,31 +2564,151 @@ function interpolateRemoteProjectiles(): SnapshotProjectile[] {
         y: lerp(previous.y, next.y, t),
         previousX: lerp(previous.previousX, next.previousX, t),
         previousY: lerp(previous.previousY, next.previousY, t),
+        timeoutTicks: lerp(previous.timeoutTicks, next.timeoutTicks, t),
+        ...(previous.vx !== undefined && next.vx !== undefined
+          ? { vx: lerp(previous.vx, next.vx, t) }
+          : {}),
+        ...(previous.vy !== undefined && next.vy !== undefined
+          ? { vy: lerp(previous.vy, next.vy, t) }
+          : {}),
       };
     });
+}
+
+function interpolateWeaponPickups(): SnapshotWeaponPickup[] {
+  const targetTime = Date.now() + serverClockOffsetMs - INTERPOLATION_DELAY_MS;
+  if (snapshotHistory.length === 0) {
+    return snapshots.pickups;
+  }
+  if (snapshotHistory.length < 2) {
+    const frame = snapshotHistory[0];
+    return extrapolateLatestWeaponPickups(frame, targetTime);
+  }
+  const afterIndex = snapshotHistory.findIndex((frame) => frame.serverTime >= targetTime);
+  if (afterIndex === 0) {
+    return snapshotHistory[0].pickups;
+  }
+  if (afterIndex === -1) {
+    return extrapolateLatestWeaponPickups(snapshotHistory.at(-1)!, targetTime);
+  }
+  const before = snapshotHistory[afterIndex - 1];
+  const after = snapshotHistory[afterIndex];
+  const t = interpolationAmount(before.serverTime, after.serverTime, targetTime);
+  return after.pickups.map((next) => {
+    const previous = before.pickups.find((pickup) => pickup.id === next.id);
+    if (!previous) {
+      return next;
+    }
+    const point2 =
+      previous.oldX !== undefined &&
+      previous.oldY !== undefined &&
+      previous.point2X !== undefined &&
+      previous.point2Y !== undefined &&
+      previous.point2OldX !== undefined &&
+      previous.point2OldY !== undefined &&
+      next.oldX !== undefined &&
+      next.oldY !== undefined &&
+      next.point2X !== undefined &&
+      next.point2Y !== undefined &&
+      next.point2OldX !== undefined &&
+      next.point2OldY !== undefined
+        ? {
+            oldX: lerp(previous.oldX, next.oldX, t),
+            oldY: lerp(previous.oldY, next.oldY, t),
+            point2X: lerp(previous.point2X, next.point2X, t),
+            point2Y: lerp(previous.point2Y, next.point2Y, t),
+            point2OldX: lerp(previous.point2OldX, next.point2OldX, t),
+            point2OldY: lerp(previous.point2OldY, next.point2OldY, t),
+          }
+        : {};
+    return {
+      ...next,
+      x: lerp(previous.x, next.x, t),
+      y: lerp(previous.y, next.y, t),
+      vx: lerp(previous.vx, next.vx, t),
+      vy: lerp(previous.vy, next.vy, t),
+      ageTicks: lerp(previous.ageTicks, next.ageTicks, t),
+      ...point2,
+    };
+  });
+}
+
+function extrapolateLatestWeaponPickups(
+  frame: SnapshotFrame,
+  targetServerTime: number,
+): SnapshotWeaponPickup[] {
+  if (!map) return frame.pickups;
+  const elapsedTicks = clamp(
+    ((targetServerTime - frame.serverTime) / 1000) / SOLDAT_TICK_SECONDS,
+    0,
+    6,
+  );
+  return frame.pickups.map((pickup) =>
+    extrapolateDroppedKnifePickup(pickup, map!, elapsedTicks));
 }
 
 function extrapolateLatestProjectile(
   projectile: SnapshotProjectile,
   serverTime: number | undefined,
-): SnapshotProjectile {
+  targetServerTime = Date.now() + serverClockOffsetMs,
+): RenderProjectile {
   if (serverTime === undefined) {
     return projectile;
   }
   const elapsedTicks = clamp(
-    ((Date.now() + serverClockOffsetMs - serverTime) / 1000) / SOLDAT_TICK_SECONDS,
+    ((targetServerTime - serverTime) / 1000) / SOLDAT_TICK_SECONDS,
     0,
     6,
   );
   if (projectile.bulletStyle === 13) {
-    const position = thrownKnifeRenderPosition(projectile, elapsedTicks);
-    const previous = thrownKnifeRenderPosition(projectile, elapsedTicks - 1);
+    const vx = projectile.vx ??
+      Math.fround((projectile.x - projectile.previousX) * 0.99) * 60;
+    const vy = projectile.vy ??
+      Math.fround((projectile.y - projectile.previousY) * 0.99) * 60;
+    const state = thrownKnifeAuthoritativeRenderState(
+      { ...projectile, vx, vy },
+      elapsedTicks,
+    );
+    const terrainCollisionAge = map
+      ? projectileMapCollisionAgeTicks(
+        {
+          id: projectile.id,
+          ownerId: projectile.ownerId,
+          fireId: projectile.fireId,
+          pelletIndex: projectile.pelletIndex,
+          x: projectile.x,
+          y: projectile.y,
+          previousX: projectile.previousX,
+          previousY: projectile.previousY,
+          vx,
+          vy,
+          timeoutTicks: Math.max(0, Math.ceil(projectile.timeoutTicks)),
+          ttl: Math.max(0, projectile.timeoutTicks) / 60,
+          gravityScale: SOLDAT_BULLET_GRAVITY_TICK * 60 * 60 / SIM_GRAVITY,
+          radius: projectile.radius,
+          damage: 0,
+          explosionRadius: 0,
+          weaponIndex: projectile.weaponIndex,
+          weaponName: projectile.weaponName,
+          bulletStyle: projectile.bulletStyle,
+          color: projectile.color,
+        },
+        map,
+        Math.max(1, Math.ceil(elapsedTicks)),
+        snapshots.players.find((player) => player.id === projectile.ownerId)?.team ?? 0,
+      )
+      : undefined;
     return {
       ...projectile,
-      x: position.x,
-      y: position.y,
-      previousX: previous.x,
-      previousY: previous.y,
+      x: state.x,
+      y: state.y,
+      previousX: state.x - state.velocityX,
+      previousY: state.y - state.velocityY,
+      timeoutTicks: state.timeoutTicks,
+      renderVelocityX: state.velocityX,
+      renderVelocityY: state.velocityY,
+      terrainTerminated:
+        terrainCollisionAge !== undefined && elapsedTicks >= terrainCollisionAge,
     };
   }
   const tickX = projectile.x - projectile.previousX;
@@ -2039,10 +2725,11 @@ function extrapolateLatestProjectile(
 }
 
 function reconcileAuthoritativeProjectiles(
-  projectiles: SnapshotProjectile[],
+  projectiles: RenderProjectile[],
 ): RenderProjectile[] {
   const now = performance.now();
   const authoritativeIds = new Set<number>();
+  const locallySimulatedKnifeIds = new Set<number>();
   const rendered = projectiles.map((projectile) => {
     if (projectile.ownerId !== localId || projectile.fireId <= 0) {
       return projectile;
@@ -2053,6 +2740,14 @@ function reconcileAuthoritativeProjectiles(
       (candidate) => projectilePredictionKey(candidate) === key,
     );
     if (!effect) {
+      return projectile;
+    }
+    if (effect.bulletStyle === 13) {
+      // Stock Soldat never replaces the owner's locally-created bullet with
+      // the server echo. Presence still acknowledges/terminates it, but the
+      // release-time client simulation remains the visual truth throughout.
+      effect.authoritativeId ??= projectile.id;
+      locallySimulatedKnifeIds.add(projectile.id);
       return projectile;
     }
     if (effect.authoritativeId === undefined) {
@@ -2078,7 +2773,9 @@ function reconcileAuthoritativeProjectiles(
     }
     return {
       ...applyProjectileVisualCorrection(projectile, effect.correction),
-      ageTicks: 1 + (now - effect.bornAt) / (SOLDAT_TICK_SECONDS * 1000),
+      renderVelocityX: projectile.renderVelocityX,
+      renderVelocityY: projectile.renderVelocityY,
+      ageTicks: (now - effect.bornAt) / (SOLDAT_TICK_SECONDS * 1000),
     };
   });
 
@@ -2091,7 +2788,9 @@ function reconcileAuthoritativeProjectiles(
       localProjectileEffects.splice(index, 1);
     }
   }
-  return rendered;
+  return rendered.filter(
+    (projectile) => !locallySimulatedKnifeIds.has(projectile.id),
+  );
 }
 
 function renderLocalProjectileEffects(): RenderProjectile[] {
@@ -2101,14 +2800,19 @@ function renderLocalProjectileEffects(): RenderProjectile[] {
     const effect = localProjectileEffects[index];
     const age = (now - effect.bornAt) / 1000;
     const ageTicks = age / SOLDAT_TICK_SECONDS;
-    if (effect.authoritativeId !== undefined) {
+    if (effect.authoritativeId !== undefined && effect.bulletStyle !== 13) {
       continue;
     }
-    if (
+    const locallyTerminated =
       age > effect.visualTtl ||
       (effect.predictedCollisionAgeTicks !== undefined &&
-        ageTicks >= effect.predictedCollisionAgeTicks)
-    ) {
+        ageTicks >= effect.predictedCollisionAgeTicks);
+    if (locallyTerminated) {
+      // Keep an invisible knife identity briefly so a lagged server snapshot
+      // cannot resurrect it after the local terrain/timeout termination.
+      if (effect.bulletStyle === 13 && age <= effect.visualTtl + 1) {
+        continue;
+      }
       localProjectileEffects.splice(index, 1);
       continue;
     }
@@ -2121,23 +2825,27 @@ function localProjectileSnapshot(effect: LocalProjectileEffect, now: number): Re
   const age = (now - effect.bornAt) / 1000;
   if (effect.bulletStyle === 13) {
     const elapsedTicks = age / SOLDAT_TICK_SECONDS;
-    const position = thrownKnifeRenderPosition(effect, elapsedTicks);
-    const previous = thrownKnifeRenderPosition(effect, elapsedTicks - 1);
+    const state = thrownKnifeCreationRenderState(effect, elapsedTicks);
     return {
       id: effect.id,
       ownerId: effect.ownerId,
       fireId: effect.fireId,
       pelletIndex: effect.pelletIndex,
-      x: position.x,
-      y: position.y,
-      previousX: previous.x,
-      previousY: previous.y,
+      x: state.x,
+      y: state.y,
+      previousX: state.x - state.velocityX,
+      previousY: state.y - state.velocityY,
+      timeoutTicks: state.timeoutTicks,
+      vx: state.velocityX * 60,
+      vy: state.velocityY * 60,
       radius: effect.radius,
       weaponIndex: effect.weaponIndex,
       weaponName: effect.weaponName,
       bulletStyle: effect.bulletStyle,
       color: effect.color,
-      ageTicks: 1 + elapsedTicks,
+      renderVelocityX: state.velocityX,
+      renderVelocityY: state.velocityY,
+      ageTicks: elapsedTicks,
     };
   }
   const previousAge = Math.max(0, age - SOLDAT_TICK_SECONDS);
@@ -2153,6 +2861,7 @@ function localProjectileSnapshot(effect: LocalProjectileEffect, now: number): Re
       effect.y +
       effect.vy * previousAge +
       0.5 * SIM_GRAVITY * effect.gravityScale * previousAge * previousAge,
+    timeoutTicks: Math.max(0, effect.ttl * 60 - age / SOLDAT_TICK_SECONDS),
     radius: effect.radius,
     weaponIndex: effect.weaponIndex,
     weaponName: effect.weaponName,
@@ -2175,11 +2884,26 @@ function interpolatePlayers(): SnapshotPlayer[] {
   const before = snapshotHistory[afterIndex - 1];
   const after = snapshotHistory[afterIndex];
   const t = interpolationAmount(before.serverTime, after.serverTime, targetTime);
+  // Position remains continuous, but stock POA animation is deliberately
+  // stepped in whole 60 Hz frames. Anchor the phase to authoritative ticks so
+  // 20 Hz snapshot timing jitter cannot make a roll speed up or slow down.
+  const targetTick = lerp(before.tick, after.tick, t);
+  const animationAmount = interpolationAmount(before.tick, after.tick, targetTick);
   return after.players.map((next) => {
     const previous = before.players.find((player) => player.id === next.id);
     if (!previous) {
       return next;
     }
+    const legs = interpolateSoldatAnimationPhase(
+      { animation: previous.legsAnimation, frame: previous.poseLegsFrame },
+      { animation: next.legsAnimation, frame: next.poseLegsFrame },
+      animationAmount,
+    );
+    const body = interpolateSoldatAnimationPhase(
+      { animation: previous.bodyAnimation, frame: previous.poseBodyFrame },
+      { animation: next.bodyAnimation, frame: next.poseBodyFrame },
+      animationAmount,
+    );
     return {
       ...next,
       x: lerp(previous.x, next.x, t),
@@ -2192,6 +2916,12 @@ function interpolatePlayers(): SnapshotPlayer[] {
       retainedPoint15Y: lerp(previous.retainedPoint15Y, next.retainedPoint15Y, t),
       retainedPoint16X: lerp(previous.retainedPoint16X, next.retainedPoint16X, t),
       retainedPoint16Y: lerp(previous.retainedPoint16Y, next.retainedPoint16Y, t),
+      legsAnimation: legs.animation,
+      poseLegsFrame: legs.frame,
+      bodyAnimation: body.animation,
+      poseBodyFrame: body.frame,
+      poseOffsetX: lerp(previous.poseOffsetX, next.poseOffsetX, t),
+      poseOffsetY: lerp(previous.poseOffsetY, next.poseOffsetY, t),
     };
   });
 }
@@ -2202,6 +2932,25 @@ function reconcileLocalPlayer(snapshot: SnapshotPlayer | undefined): void {
   }
   const reconciledAt = performance.now();
   const authoritative = simPlayerFromSnapshot(snapshot);
+  const weaponSwitchResolution = reconcilePendingWeaponSwitch(
+    pendingWeaponSwitch,
+    snapshot.inputSeq,
+    snapshot.weaponIndex,
+  );
+  pendingWeaponSwitch = weaponSwitchResolution.pending;
+  if (pendingWeaponSwitch) {
+    const optimisticWeaponIndex = weaponSwitchResolution.weaponIndex;
+    const optimisticAmmo = localPredicted?.ammoByWeapon[optimisticWeaponIndex];
+    authoritative.weaponIndex = optimisticWeaponIndex;
+    authoritative.input.weaponIndex = optimisticWeaponIndex;
+    authoritative.reloadTimer = 0;
+    authoritative.reloadDuration = 0;
+    authoritative.reloadWeaponIndex = undefined;
+    authoritative.reloadAmmo = 0;
+    if (optimisticAmmo !== undefined) {
+      authoritative.ammoByWeapon[optimisticWeaponIndex] = optimisticAmmo;
+    }
+  }
   pendingInputs = replayUnacknowledgedInputs(
     authoritative,
     map,
@@ -2209,7 +2958,8 @@ function reconcileLocalPlayer(snapshot: SnapshotPlayer | undefined): void {
     snapshot.inputSeq,
     {
       gostekAnimations,
-      usesPunchAnimation: usesPunchAnimation(weapons[selectedWeaponIndex]),
+      usesPunchAnimation: usesPunchAttack(weapons[selectedWeaponIndex]),
+      actionInputsResolved: true,
     },
   );
   if (localPredicted) {
@@ -2247,6 +2997,7 @@ function reconcileLocalPlayer(snapshot: SnapshotPlayer | undefined): void {
   localPredicted = authoritative;
   if (pendingThrowCommandSeq >= 0 && snapshot.inputSeq >= pendingThrowCommandSeq) {
     pendingThrowCommandSeq = -1;
+    clearPendingThrowReleaseState();
   }
   if (lastLocalPredictionAt === 0) {
     lastLocalPredictionAt = performance.now();
@@ -2274,25 +3025,82 @@ function predictLocalPlayer(sample: InputState): void {
   if (!localPredicted || !map || localPredicted.health <= 0) {
     return;
   }
+  const wasRolling = isRollAnimation(localPredicted.bodyAnimation);
+  const wasJumping = isJumpAnimation(localPredicted.legsAnimation);
+  const canPlayGroundRoll =
+    localPredicted.onGround &&
+    sample.down &&
+    (sample.left || sample.right);
+  if (
+    localPredicted.bodyAnimation === "throwWeapon" &&
+    localPredicted.bodyFrame === 2 &&
+    localPredicted.bodyFrameTick === 0
+  ) {
+    audio.play("throwgun.wav", 1);
+    recordPredictedLocalEvent("weaponThrow", localPredicted.weaponIndex);
+  }
   localPredicted.input = { ...sample };
   localPredicted.weaponIndex = selectedWeaponIndex;
   stepPlayer(localPredicted, map, SOLDAT_TICK_SECONDS, {
     gostekAnimations,
-    usesPunchAnimation: usesPunchAnimation(weapons[selectedWeaponIndex]),
+    usesPunchAnimation: usesPunchAttack(weapons[selectedWeaponIndex]),
+    actionInputsResolved: true,
   });
+  if (!wasJumping && isJumpAnimation(localPredicted.legsAnimation)) {
+    audio.play("jump.wav", 1);
+    recordPredictedLocalEvent("jump", undefined);
+  }
+  if (
+    canPlayGroundRoll &&
+    !wasRolling &&
+    isRollAnimation(localPredicted.bodyAnimation)
+  ) {
+    audio.play("roll.wav", 1);
+    recordPredictedLocalEvent("roll", undefined);
+  }
   lastLocalPredictionAt = performance.now();
 }
 
-function usesPunchAnimation(weapon: WeaponDefinition | undefined): boolean {
-  return weapon?.name === "Combat Knife" || weapon?.name === "Punch";
+function isRollAnimation(animation: SimPlayer["bodyAnimation"]): boolean {
+  return animation === "roll" || animation === "rollBack";
+}
+
+function isJumpAnimation(animation: SimPlayer["legsAnimation"]): boolean {
+  return animation === "jump" || animation === "jumpSide";
+}
+
+function bodyUsesPoaLockedArms(animation: SimPlayer["bodyAnimation"]): boolean {
+  return isRollAnimation(animation) || animation === "punch" || animation === "throwWeapon";
 }
 
 function predictLocalFire(): void {
-  if (!localPredicted || !input.fire || weapons.length === 0) {
+  if (!localPredicted || weapons.length === 0) {
     return;
   }
   const weapon = weapons[selectedWeaponIndex];
-  if (!weapon || localPredicted.health <= 0 || localPredicted.reloadTimer > 0) {
+  if (!weapon || localPredicted.health <= 0) {
+    return;
+  }
+  if (usesPunchAttack(weapon)) {
+    const strikeTick = localPredicted.meleeStrikeTick;
+    if (
+      strikeTick === undefined ||
+      strikeTick !== localPredicted.simulationTick ||
+      strikeTick === lastPredictedMeleeStrikeTick
+    ) {
+      return;
+    }
+    lastPredictedMeleeStrikeTick = strikeTick;
+    input.fireId += 1;
+    if (weapon.name === "Combat Knife") {
+      audio.play("knife.wav", 1);
+    }
+    recordPredictedLocalEvent("fire", weapon.index);
+    return;
+  }
+  const ammoInClip = localPredicted.ammoByWeapon[weapon.index] ?? weapon.ammo;
+  const interruptsSpasReload = canInterruptSpasReloadForShot(localPredicted, weapon);
+  if (!input.fire || (localPredicted.reloadTimer > 0 && !interruptsSpasReload)) {
     return;
   }
   if (weapon.fireMode === 2 && localPredicted.wasFiring) {
@@ -2308,7 +3116,6 @@ function predictLocalFire(): void {
     return;
   }
 
-  const ammoInClip = localPredicted.ammoByWeapon[weapon.index] ?? weapon.ammo;
   if (ammoInClip <= 0) {
     startReload(localPredicted, weapon);
     audio.play(reloadSoundForWeapon(weapon), 1);
@@ -2317,6 +3124,9 @@ function predictLocalFire(): void {
   }
 
   nextPredictedFireAt = nextFireAt;
+  if (interruptsSpasReload) {
+    interruptSpasReloadForShot(localPredicted, weapon);
+  }
   localPredicted.fireCooldown = fireIntervalSeconds(weapon);
   localPredicted.ammoByWeapon[weapon.index] = Math.max(0, ammoInClip - 1);
   if (localPredicted.ammoByWeapon[weapon.index] === 0 && weapon.reloadTimeTicks > 3) {
@@ -2335,6 +3145,18 @@ function predictLocalFire(): void {
   recordPredictedLocalEvent("fire", weapon.index);
 }
 
+function predictLocalReload(): void {
+  if (!localPredicted || !input.reload) {
+    return;
+  }
+  const weapon = weapons[selectedWeaponIndex];
+  if (!weapon || !beginManualReload(localPredicted, weapon)) {
+    return;
+  }
+  audio.play(reloadSoundForWeapon(weapon), 1);
+  recordPredictedLocalEvent("reload", weapon.index);
+}
+
 function predictLocalThrow(sample: InputState): void {
   if (!localPredicted || !map || sample.throwId <= lastPredictedThrowId) return;
   lastPredictedThrowId = sample.throwId;
@@ -2343,17 +3165,41 @@ function predictLocalThrow(sample: InputState): void {
 
   const projectile = spawnThrownKnife(
     nextLocalProjectileId--,
-    { ...localPredicted, input: { ...sample }, ammoByWeapon: { ...localPredicted.ammoByWeapon } },
+    {
+      ...localPredicted,
+      // stepPlayer has already applied Control.pas' tick-velocity cursor
+      // adjustment to this input. Reusing the raw sample here made client and
+      // server normalize subtly different throw directions while moving.
+      input: { ...localPredicted.input },
+      ammoByWeapon: { ...localPredicted.ammoByWeapon },
+    },
     weapon,
     sample.throwId,
     sample.throwChargeTicks,
   );
-  if (stepProjectile(projectile, map, SOLDAT_TICK_SECONDS)) {
-    const visualTtl = 0.55;
+  // Native ClientSendBullet transmits the exact BulletParts state created by
+  // the local release. Retain it with the cumulative throwId until input ack;
+  // reconstructing from a later server pose bends the authoritative path.
+  const releaseState = {
+    throwLaunchX: Math.fround(projectile.x),
+    throwLaunchY: Math.fround(projectile.y),
+    throwVelocityX: Math.fround(projectile.vx / 60),
+    throwVelocityY: Math.fround(projectile.vy / 60),
+  };
+  Object.assign(sample, releaseState);
+  Object.assign(input, releaseState);
+  if (stepProjectile(
+    projectile,
+    map,
+    SOLDAT_TICK_SECONDS,
+    { ownerTeam: localPredicted.team },
+  )) {
+    const visualTtl = 7;
     const predictedCollisionAgeTicks = projectileMapCollisionAgeTicks(
       projectile,
       map,
       Math.ceil(visualTtl / SOLDAT_TICK_SECONDS),
+      localPredicted.team ?? 0,
     );
     const visualDeltaX = (localRenderedPosition?.x ?? localPredicted.x) - localPredicted.x;
     const visualDeltaY = (localRenderedPosition?.y ?? localPredicted.y) - localPredicted.y;
@@ -2365,7 +3211,9 @@ function predictLocalThrow(sample: InputState): void {
       ...projectile,
       bornAt: performance.now(),
       visualTtl,
-      predictedCollisionAgeTicks,
+      predictedCollisionAgeTicks: predictedCollisionAgeTicks === undefined
+        ? undefined
+        : 1 + predictedCollisionAgeTicks,
       correction: { x: 0, y: 0, previousX: 0, previousY: 0 },
       correctionAt: performance.now(),
     });
@@ -2379,10 +3227,13 @@ function predictLocalThrow(sample: InputState): void {
   }
   localPredicted.weaponIndex = punchIndex;
   localPredicted.reloadTimer = 0;
+  localPredicted.bodyAnimation = "stand";
+  localPredicted.bodyFrame = 1;
+  localPredicted.bodyFrameTick = 0;
+  localPredicted.bodyAnimationSpeed = undefined;
   selectedWeaponIndex = punchIndex;
   input.weaponIndex = punchIndex;
   weaponSelect.value = String(punchIndex);
-  audio.play("throwgun.wav", 1);
 }
 
 function spawnLocalProjectileEffects(weapon: WeaponDefinition, fireId: number): void {
@@ -2468,7 +3319,7 @@ function localPredictedRenderPlayer(): EffectPlayer {
 }
 
 function recordPredictedLocalEvent(
-  kind: "fire" | "reload" | "weaponSwitch",
+  kind: "fire" | "reload" | "weaponSwitch" | "jump" | "roll" | "weaponThrow",
   weaponIndex: number | undefined,
 ): void {
   predictedLocalEvents.push({ kind, weaponIndex, createdAt: Date.now() });
@@ -2480,7 +3331,12 @@ function recordPredictedLocalEvent(
 function consumePredictedLocalEvent(event: ServerGameEvent): boolean {
   if (
     event.playerId !== localId ||
-    (event.kind !== "fire" && event.kind !== "reload" && event.kind !== "weaponSwitch")
+    (event.kind !== "fire" &&
+      event.kind !== "reload" &&
+      event.kind !== "weaponSwitch" &&
+      event.kind !== "jump" &&
+      event.kind !== "roll" &&
+      event.kind !== "weaponThrow")
   ) {
     return false;
   }
@@ -2500,7 +3356,7 @@ function consumePredictedLocalEvent(event: ServerGameEvent): boolean {
 
 function simPlayerFromSnapshot(snapshot: SnapshotPlayer): SimPlayer {
   const weapon = weapons[snapshot.weaponIndex];
-  const reloadDuration = snapshot.reloading && weapon ? reloadSeconds(weapon) : 0;
+  const reloadState = reconstructReloadState(snapshot, weapon);
   return {
     id: snapshot.id,
     name: snapshot.name,
@@ -2523,16 +3379,14 @@ function simPlayerFromSnapshot(snapshot: SnapshotPlayer): SimPlayer {
     wasJumping: snapshot.wasJumping,
     wasRunningLeft: snapshot.wasRunningLeft,
     proneDirection: snapshot.proneDirection,
+    grenadeCanThrow: snapshot.grenadeCanThrow,
     wasFiring: input.fire,
     fireCooldown: 0,
     weaponIndex: snapshot.weaponIndex,
     primaryWeaponIndex: snapshot.primaryWeaponIndex,
     secondaryWeaponIndex: snapshot.secondaryWeaponIndex,
     ammoByWeapon: { [snapshot.weaponIndex]: snapshot.ammoInClip },
-    reloadTimer: snapshot.reloading ? reloadDuration * (1 - snapshot.reloadProgress) : 0,
-    reloadDuration,
-    reloadWeaponIndex: snapshot.reloading ? snapshot.weaponIndex : undefined,
-    reloadAmmo: snapshot.reloading && weapon ? weapon.ammo : 0,
+    ...reloadState,
     kills: snapshot.kills,
     deaths: snapshot.deaths,
     legsAnimation: snapshot.legsAnimation,
@@ -2545,6 +3399,10 @@ function simPlayerFromSnapshot(snapshot: SnapshotPlayer): SimPlayer {
       snapshot.bodyAnimation === "throwWeapon" && weapon?.name === "Combat Knife"
         ? 2
         : undefined,
+    poseLegsFrame: snapshot.poseLegsFrame,
+    poseBodyFrame: snapshot.poseBodyFrame,
+    poseOffsetX: snapshot.poseOffsetX,
+    poseOffsetY: snapshot.poseOffsetY,
     retainedPoint15X: snapshot.retainedPoint15X,
     retainedPoint15Y: snapshot.retainedPoint15Y,
     retainedPoint16X: snapshot.retainedPoint16X,
@@ -2601,14 +3459,14 @@ function snapshotFromLocalPlayer(
     wasJumping: player.wasJumping,
     wasRunningLeft: player.wasRunningLeft,
     proneDirection: player.proneDirection,
+    grenadeCanThrow: player.grenadeCanThrow ?? fallback?.grenadeCanThrow ?? true,
     weaponIndex: player.weaponIndex,
     primaryWeaponIndex: player.primaryWeaponIndex ?? fallback?.primaryWeaponIndex ?? player.weaponIndex,
     secondaryWeaponIndex: player.secondaryWeaponIndex ?? fallback?.secondaryWeaponIndex ?? player.weaponIndex,
     weaponName: weapon?.name ?? fallback?.weaponName ?? "Weapon",
     ammoInClip: predictedAmmo,
-    reloading: player.reloadTimer > 0 || (fallback?.reloading ?? false),
-    reloadProgress:
-      player.reloadTimer > 0 ? reloadProgressForPlayer(player) : fallback?.reloadProgress ?? 0,
+    reloading: player.reloadTimer > 0,
+    reloadProgress: player.reloadTimer > 0 ? reloadProgressForPlayer(player) : 0,
     kills: fallback?.kills ?? player.kills,
     deaths: fallback?.deaths ?? player.deaths,
     legsAnimation: player.legsAnimation,
@@ -2617,6 +3475,10 @@ function snapshotFromLocalPlayer(
     bodyAnimation: player.bodyAnimation,
     bodyFrame: player.bodyFrame,
     bodyFrameTick: player.bodyFrameTick,
+    poseLegsFrame: player.poseLegsFrame,
+    poseBodyFrame: player.poseBodyFrame,
+    poseOffsetX: player.poseOffsetX,
+    poseOffsetY: player.poseOffsetY,
     retainedPoint15X: player.retainedPoint15X ?? fallback?.retainedPoint15X ?? player.x,
     retainedPoint15Y: player.retainedPoint15Y ?? fallback?.retainedPoint15Y ?? player.y,
     retainedPoint16X: player.retainedPoint16X ?? fallback?.retainedPoint16X ?? player.x,
@@ -2646,10 +3508,36 @@ function selectWeapon(index: number): void {
     localPredicted.reloadTimer = 0;
   }
   if (previousWeaponIndex !== index) {
+    pendingWeaponSwitch = beginPendingWeaponSwitch(input.seq, index);
     nextPredictedFireAt = Math.max(nextPredictedFireAt, performance.now() + 80);
     audio.play("changeweapon.wav", 1);
     recordPredictedLocalEvent("weaponSwitch", index);
   }
+}
+
+function selectWeaponFromMenu(index: number): void {
+  if (!localPredicted || index < 0 || index >= weapons.length) {
+    weaponSelect.value = String(selectedWeaponIndex);
+    return;
+  }
+  const weapon = weapons[index];
+  const knifeOnly = roundState?.mode === "knifeDeathmatch";
+  if (knifeOnly || weapon.name === "Combat Knife") {
+    selectWeapon(index);
+    return;
+  }
+  if (!isLoadoutPrimaryWeapon(weapon)) {
+    weaponSelect.value = String(selectedWeaponIndex);
+    return;
+  }
+
+  const knife = weapons.find((candidate) => candidate.name === "Combat Knife");
+  localPredicted.primaryWeaponIndex = index;
+  localPredicted.preferredPrimaryWeaponIndex = index;
+  if (knife) localPredicted.secondaryWeaponIndex = knife.index;
+  localPredicted.ammoByWeapon[index] = weapon.ammo;
+  net?.send({ type: "loadout", primaryWeaponIndex: index });
+  selectWeapon(index);
 }
 
 function switchOwnedWeapon(): void {
@@ -2659,25 +3547,36 @@ function switchOwnedWeapon(): void {
   selectWeapon(localPredicted.weaponIndex === primary ? secondary : primary);
 }
 
+function selectOwnedWeaponSlot(slot: 0 | 1): void {
+  if (!localPredicted) return;
+  selectWeapon(
+    slot === 0
+      ? localPredicted.primaryWeaponIndex ?? localPredicted.weaponIndex
+      : localPredicted.secondaryWeaponIndex ?? localPredicted.weaponIndex,
+  );
+}
+
 function updateOwnedWeaponUi(snapshot: SnapshotPlayer | undefined): void {
   if (!snapshot) return;
   const owned = new Set([snapshot.primaryWeaponIndex, snapshot.secondaryWeaponIndex]);
-  for (const option of [...weaponSelect.options]) {
-    option.disabled = !owned.has(Number(option.value));
+  const knifeOnly = roundState?.mode === "knifeDeathmatch";
+  for (const [index, option] of [...weaponSelect.options].entries()) {
+    const unavailable = knifeOnly
+      ? !owned.has(index)
+      : weapons[index]?.name !== "Combat Knife" &&
+        !isLoadoutPrimaryWeapon(weapons[index]);
+    option.hidden = unavailable;
+    option.disabled = unavailable;
   }
-  if (pendingThrowCommandSeq < 0) {
+  if (pendingThrowCommandSeq < 0 && !pendingWeaponSwitch) {
     selectedWeaponIndex = snapshot.weaponIndex;
     input.weaponIndex = snapshot.weaponIndex;
     weaponSelect.value = String(snapshot.weaponIndex);
+  } else if (pendingWeaponSwitch) {
+    selectedWeaponIndex = pendingWeaponSwitch.weaponIndex;
+    input.weaponIndex = pendingWeaponSwitch.weaponIndex;
+    weaponSelect.value = String(pendingWeaponSwitch.weaponIndex);
   }
-}
-
-function weaponIndexFromKey(code: string): number | undefined {
-  if (!/^Digit[0-9]$/.test(code)) {
-    return undefined;
-  }
-  const digit = Number(code.slice("Digit".length));
-  return digit === 0 ? 9 : digit - 1;
 }
 
 function drawGostek(player: SnapshotPlayer, direction: -1 | 1): void {
@@ -2700,26 +3599,32 @@ function drawGostek(player: SnapshotPlayer, direction: -1 | 1): void {
 function gostekPoseForPlayer(player: SnapshotPlayer, direction: -1 | 1): GostekSkeletonPose {
   const pose = composeGostekSkeleton(
     {
-      origin: { x: 0, y: 0 },
+      // Native builds the visible skeleton before its map-collision pass and
+      // advances the POA counters only afterward. The pose descriptor keeps
+      // presentation at that exact phase without feeding it back into sim.
+      origin: { x: player.poseOffsetX, y: player.poseOffsetY },
       aim: { x: player.aimX - player.x, y: player.aimY - player.y },
       direction,
       position: gostekPositionForLegsAnimation(player.legsAnimation),
-      legs: { animation: player.legsAnimation, frame: player.legsFrame },
-      body: { animation: player.bodyAnimation, frame: player.bodyFrame },
+      legs: { animation: player.legsAnimation, frame: player.poseLegsFrame },
+      body: { animation: player.bodyAnimation, frame: player.poseBodyFrame },
     },
     gostekAnimations,
   );
-  // Snapshot animation counters are already post-DoAnimation. Native weapon
-  // attachment and the following tick's Fire use the pre-DoAnimation skeleton
-  // points retained by the preceding Sprite.Update.
-  pose.points[14] = {
-    x: player.retainedPoint15X - player.x,
-    y: player.retainedPoint15Y - player.y,
-  };
-  pose.points[15] = {
-    x: player.retainedPoint16X - player.x,
-    y: player.retainedPoint16Y - player.y,
-  };
+  if (!bodyUsesPoaLockedArms(player.bodyAnimation)) {
+    // Keep ordinary held weapons on the retained Fire-phase anchors. During a
+    // POA-locked body animation both endpoints must instead come from the same
+    // discrete render phase as the torso; independently lerping the retained
+    // anchors was the visible mixed-frame roll bug.
+    pose.points[14] = {
+      x: player.retainedPoint15X - player.x,
+      y: player.retainedPoint15Y - player.y,
+    };
+    pose.points[15] = {
+      x: player.retainedPoint16X - player.x,
+      y: player.retainedPoint16Y - player.y,
+    };
+  }
   return pose;
 }
 
@@ -3011,12 +3916,18 @@ function weaponFireSpriteFile(name: string): string | undefined {
   }
 }
 
-function projectileSprite(projectile: SnapshotProjectile): CanvasImageSource | undefined {
-  const file = projectileSpriteFile(projectile);
+function projectileSprite(
+  projectile: SnapshotProjectile,
+  renderVelocityX?: number,
+): CanvasImageSource | undefined {
+  const file = projectileSpriteFile(projectile, renderVelocityX);
   return drawableFor(`/assets/shared/weapons-gfx/${file}`);
 }
 
-function projectileSpriteFile(projectile: SnapshotProjectile): string {
+function projectileSpriteFile(
+  projectile: SnapshotProjectile,
+  renderVelocityX?: number,
+): string {
   if (projectile.bulletStyle === 1) {
     return plainBulletSpriteFile(projectile.weaponName);
   }
@@ -3035,7 +3946,9 @@ function projectileSpriteFile(projectile: SnapshotProjectile): string {
     case 12:
       return "missile.png";
     case 13:
-      return projectile.x >= projectile.previousX ? "knife.png" : "knife2.png";
+      return (renderVelocityX ?? projectile.x - projectile.previousX) >= 0
+        ? "knife.png"
+        : "knife2.png";
     default:
       return "bullet.png";
   }
@@ -3436,49 +4349,6 @@ function explosionFrame(t: number): string {
   return EXPLOSION_FRAME_PATHS[frame - 1] ?? EXPLOSION_FRAME_PATHS[0];
 }
 
-function soundForDistance(file: string, x: number, y: number): string {
-  const distanceFactor = Math.hypot(x - camera.x, y - camera.y) / SOUND_MAXDIST;
-  if (distanceFactor <= 0.5) {
-    return file;
-  }
-  if (file === "m79-explosion.wav") {
-    return "dist-m79.wav";
-  }
-  if (
-    file === "grenade-explosion.wav" ||
-    file === "clustergrenade.wav" ||
-    file === "cluster-explosion.wav"
-  ) {
-    return "dist-grenade.wav";
-  }
-  if (isGunFireSound(file)) {
-    return `dist-gun${Math.floor(Math.random() * 4) + 1}.wav`;
-  }
-  return file;
-}
-
-function isGunFireSound(file: string): boolean {
-  switch (file) {
-    case "ak74-fire.wav":
-    case "m249-fire.wav":
-    case "ruger77-fire.wav":
-    case "spas12-fire.wav":
-    case "deserteagle-fire.wav":
-    case "steyraug-fire.wav":
-    case "barretm82-fire.wav":
-    case "minigun-fire.wav":
-    case "colt1911-fire.wav":
-      return true;
-    default:
-      return false;
-  }
-}
-
-function spatialVolume(x: number, y: number): number {
-  const distance = Math.hypot(x - camera.x, y - camera.y);
-  return clamp(1 - distance / SOUND_MAXDIST, 0, 1);
-}
-
 async function preloadRenderAssets(): Promise<void> {
   await Promise.allSettled(PRELOADED_DRAWABLE_PATHS.map((path) => preloadDrawable(path)));
 }
@@ -3738,14 +4608,16 @@ function lerp(a: number, b: number, t: number): number {
 }
 
 type SnapshotFrame = {
+  tick: number;
   receivedAt: number;
   serverTime: number;
   players: SnapshotPlayer[];
   projectiles: SnapshotProjectile[];
+  pickups: SnapshotWeaponPickup[];
 };
 
 type PredictedLocalEvent = {
-  kind: "fire" | "reload" | "weaponSwitch";
+  kind: "fire" | "reload" | "weaponSwitch" | "jump" | "roll" | "weaponThrow";
   weaponIndex: number | undefined;
   createdAt: number;
 };
@@ -3805,6 +4677,11 @@ type LocalProjectileEffect = SimProjectile & {
 type RenderProjectile = SnapshotProjectile & {
   /** Client-only native age, including the creation tick. */
   ageTicks?: number;
+  /** Interpolated native BulletParts velocity in pixels per 60 Hz tick. */
+  renderVelocityX?: number;
+  renderVelocityY?: number;
+  /** Latest-state extrapolation reached native sampled terrain this frame. */
+  terrainTerminated?: boolean;
 };
 
 type JetTrailEffect = {
@@ -3873,21 +4750,21 @@ class AudioManager {
     }
   }
 
-  play(file: string, volume = 1): void {
+  play(file: string, volume = 1, pan = 0): void {
     if (!this.unlocked || volume <= 0) {
       return;
     }
 
     const now = Date.now();
-    const throttleKey = `${file}:${Math.round(volume * 10)}`;
+    const throttleKey = `${file}:${Math.round(volume * 10)}:${Math.round(pan * 10)}`;
     const last = this.lastPlayedAt.get(throttleKey) ?? 0;
     if (now - last < 28) {
       return;
     }
     this.lastPlayedAt.set(throttleKey, now);
 
-    const playbackRate = 0.96 + Math.random() * 0.08;
-    if (this.playBuffered(file, clamp(volume, 0, 1), playbackRate)) {
+    const playbackRate = 1;
+    if (this.playBuffered(file, Math.max(0, volume), playbackRate, pan)) {
       return;
     }
 
@@ -3962,7 +4839,12 @@ class AudioManager {
     return load;
   }
 
-  private playBuffered(file: string, volume: number, playbackRate: number): boolean {
+  private playBuffered(
+    file: string,
+    volume: number,
+    playbackRate: number,
+    pan: number,
+  ): boolean {
     const context = this.ensureContext();
     const buffer = this.buffers.get(file);
     if (!context || !buffer) {
@@ -3974,7 +4856,14 @@ class AudioManager {
     source.playbackRate.value = playbackRate;
     gain.gain.value = volume;
     source.connect(gain);
-    gain.connect(context.destination);
+    if (typeof context.createStereoPanner === "function") {
+      const panner = context.createStereoPanner();
+      panner.pan.value = clamp(pan, -1, 1);
+      gain.connect(panner);
+      panner.connect(context.destination);
+    } else {
+      gain.connect(context.destination);
+    }
     source.start();
     return true;
   }

@@ -9,9 +9,15 @@ import {
   fireIntervalSeconds,
   isMeleeWeapon,
   reloadSeconds,
+  usesPunchAttack,
   type WeaponDefinition,
 } from "./weapons";
 import type { TeamId } from "./gameModes";
+import {
+  evaluateNativeExplosion,
+  type NativeExplosionKind,
+} from "./explosionDamage";
+import { nativeFragGrenadeThrow } from "./grenadeThrow";
 
 export type InputState = {
   seq: number;
@@ -21,6 +27,15 @@ export type InputState = {
   throwId: number;
   /** Native knife charge in 60 Hz ticks (0..30, corresponding to frames 1..16 at speed 2). */
   throwChargeTicks: number;
+  /**
+   * Native ClientBulletSnapshot state captured at knife release. Velocity is
+   * in BulletParts pixels/tick. These four fields are present together and
+   * retained with throwId until the server acknowledges that input sample.
+   */
+  throwLaunchX?: number;
+  throwLaunchY?: number;
+  throwVelocityX?: number;
+  throwVelocityY?: number;
   throwWeapon: boolean;
   left: boolean;
   right: boolean;
@@ -30,6 +45,10 @@ export type InputState = {
   prone: boolean;
   jet: boolean;
   fire: boolean;
+  /** Native Control.ThrowNade; the stock client binds this to E. */
+  grenade: boolean;
+  /** Native Control.Reload; the stock client binds this to R. */
+  reload: boolean;
   weaponIndex: number;
   aimX: number;
   aimY: number;
@@ -51,6 +70,7 @@ export type SoldatAnimationName =
   | "proneMove"
   | "getUp"
   | "punch"
+  | "throw"
   | "throwWeapon";
 
 export type SimPlayer = {
@@ -80,11 +100,26 @@ export type SimPlayer = {
   weaponIndex: number;
   primaryWeaponIndex?: number;
   secondaryWeaponIndex?: number;
+  /** User-selected primary retained across deaths and temporary special modes. */
+  preferredPrimaryWeaponIndex?: number;
   ammoByWeapon: Record<number, number>;
   reloadTimer: number;
   reloadDuration: number;
   reloadWeaponIndex: number | undefined;
   reloadAmmo: number;
+  /** SPAS uses its source per-shell reload loop instead of ReloadTime. */
+  reloadShellByShell?: boolean;
+  /** Native GrenadeCanThrow latch; holding E can release only once. */
+  grenadeCanThrow?: boolean;
+  /** A successful release may finish visually without spawning a second grenade. */
+  grenadeThrowCompleted?: boolean;
+  /** Throw animation release captured during this native simulation tick. */
+  grenadeThrowTick?: number;
+  grenadeThrowFrame?: number;
+  /** Client-side Control.pas history for mutually-exclusive action keys. */
+  wasThrowingGrenade?: boolean;
+  wasThrowingWeapon?: boolean;
+  wasReloadingWeapon?: boolean;
   kills: number;
   deaths: number;
   /** Native respawn delay in 60 Hz ticks; decremented by the room lifecycle. */
@@ -95,6 +130,12 @@ export type SimPlayer = {
   bodyAnimation: SoldatAnimationName;
   bodyFrame: number;
   bodyFrameTick: number;
+  /** Frames sampled for the native skeleton before DoAnimation advances them. */
+  poseLegsFrame: number;
+  poseBodyFrame: number;
+  /** Difference between that sampled skeleton origin and the collision-resolved particle. */
+  poseOffsetX: number;
+  poseOffsetY: number;
   /** Native ThrowWeapon uses speed 2 for the knife and speed 1 for gun drops. */
   bodyAnimationSpeed?: number;
   /** Source-native force accumulated by Control for the next 60 Hz Euler tick. */
@@ -104,6 +145,8 @@ export type SimPlayer = {
   simulationAccumulator?: number;
   /** Per-player stand-in for Soldat's global MainTickCounter. */
   simulationTick?: number;
+  /** Prevents multiple collision probes healing more than once on one source tick. */
+  lastRegenerationTick?: number;
   /** Facing used by Control; Soldat updates it from the aim after Control runs. */
   direction?: -1 | 1;
   /** Skeleton.Pos[15] retained by the preceding native sprite update. */
@@ -118,6 +161,12 @@ export type SimPlayer = {
   firePoint16Y?: number;
   fireVelocityX?: number;
   fireVelocityY?: number;
+  /** Control.pas created a Punch/Knife bullet during this native tick. */
+  meleeStrikeTick?: number;
+  /** Source Skeleton.Pos[16] strike origin captured before the skeleton rebuild. */
+  meleeStrikeX?: number;
+  meleeStrikeY?: number;
+  meleeStrikeDirection?: -1 | 1;
   input: InputState;
 };
 
@@ -128,6 +177,8 @@ export type StepPlayerOptions = {
   gostekAnimations?: GostekAnimationLibrary;
   /** The equipped native weapon is NOWEAPON/Punch or Combat Knife. */
   usesPunchAnimation?: boolean;
+  /** The caller already ran Control.pas' conflicting-action arbitration. */
+  actionInputsResolved?: boolean;
 };
 
 export type SimProjectile = {
@@ -142,20 +193,46 @@ export type SimProjectile = {
   previousY: number;
   vx: number;
   vy: number;
+  /** Velocity entering the current collision pass, before BulletParts damping. */
+  collisionVX?: number;
+  collisionVY?: number;
+  /** Native integer TimeOut; ttl is retained as a seconds-facing view. */
+  timeoutTicks?: number;
   ttl: number;
   gravityScale: number;
   radius: number;
   damage: number;
+  /** Native TGun.HitMultiply, evaluated against the current bullet speed. */
+  hitMultiply?: number;
+  collisionHitMultiply?: number;
+  initialX?: number;
+  initialY?: number;
+  damageDegradeCount?: number;
+  modifierHead?: number;
+  modifierChest?: number;
+  modifierLegs?: number;
   /** Internal THROWNKNIFE HitMultiply * 0.01 for impact-speed damage. */
   damagePerSpeedTick?: number;
   knifeLaunchX?: number;
   knifeLaunchY?: number;
   knifeDamageDegradeCount?: number;
   explosionRadius: number;
+  /** ExplosionHit profile selected from the native bullet style. */
+  explosionKind?: NativeExplosionKind;
+  /**
+   * BulletParts.Pos at the instant native Hit() runs. This intentionally can
+   * differ from the collision point retained in x/y (Bullets.pas:1250-1325,
+   * 1681-1687, 1738-1747, 1792-1804, 2096-2110, and 610-635).
+   */
+  explosionX?: number;
+  explosionY?: number;
   weaponIndex: number;
   weaponName: string;
   bulletStyle: number;
   color: string;
+  /** Native melee collision begins at current Skeleton.Pos[15] + hands aim * 4. */
+  meleeSweepStartX?: number;
+  meleeSweepStartY?: number;
 };
 
 export type SimWeaponPickup = {
@@ -169,15 +246,22 @@ export type SimWeaponPickup = {
   vy: number;
   ageTicks: number;
   ttlTicks: number;
+  /** Native RifleSkeleton18 point 1 history (Combat Knife things only). */
+  oldX?: number;
+  oldY?: number;
+  /** Native RifleSkeleton18 point 2 state (Combat Knife things only). */
+  point2X?: number;
+  point2Y?: number;
+  point2OldX?: number;
+  point2OldY?: number;
+  staticType?: boolean;
+  /** Native texture variant selected from the owner's facing at creation. */
+  flipped?: boolean;
+  /** CreateThing retains its owner for team-polygon collision. */
+  ownerTeam?: TeamId;
 };
 
 export const THROWN_KNIFE_IDENTITY_BIT = 0x8000_0000;
-/**
- * Deliberate stock-game feel tune: native 1.8 config uses 0 here. Partial
- * inheritance keeps a moving throw connected to its owner without giving the
- * knife the full momentum transfer of a grenade (1.0) or firearm (0.5).
- */
-export const STOCK_THROWN_KNIFE_INHERITED_VELOCITY = 0.25;
 
 export type ProjectileHit = {
   playerId: string;
@@ -185,11 +269,57 @@ export type ProjectileHit = {
   killed: boolean;
   x: number;
   y: number;
+  bodyPart?: number;
+};
+
+export type ExplosionHit = ProjectileHit & {
+  distance: number;
+  damage: number;
+  pushX: number;
+  pushY: number;
+};
+
+export type ThrownKnifeLaunchState = {
+  x: number;
+  y: number;
+  /** Native BulletParts velocity in pixels per 60 Hz tick. */
+  velocityX: number;
+  velocityY: number;
+};
+
+export type ThrownKnifeTermination =
+  | "none"
+  | "map"
+  | "collider"
+  | "player"
+  | "timeout"
+  | "bounds"
+  | "sectorExit";
+
+export type ThrownKnifeTickOutcome = {
+  alive: boolean;
+  termination: ThrownKnifeTermination;
+  hit?: ProjectileHit;
+  pickupPosition?: Vec2;
+  /** Pre-Euler native tick velocity used by damage, push, and effects. */
+  impactVelocityTick: Vec2;
+};
+
+export type ThrownKnifeTickOptions = {
+  ownerTeam?: TeamId;
+  canDamage?: (player: SimPlayer) => boolean;
+  weaponPush?: number;
 };
 
 export const SIM_GRAVITY = 1150;
-const SOLDAT_GRAVITY_ACCELERATION = 0.06 * 60 * 60;
-const SOLDAT_BULLET_GRAVITY_ACCELERATION = 0.06 * 2.25 * 60 * 60;
+const SOLDAT_GRAVITY_TICK = Math.fround(0.06);
+/** Anims.pas assigns the Single GRAV first, then GRAV * 2.25 to Single. */
+export const SOLDAT_BULLET_GRAVITY_TICK = Math.fround(
+  SOLDAT_GRAVITY_TICK * 2.25,
+);
+const SOLDAT_GRAVITY_ACCELERATION = SOLDAT_GRAVITY_TICK * 60 * 60;
+const SOLDAT_BULLET_GRAVITY_ACCELERATION =
+  SOLDAT_BULLET_GRAVITY_TICK * 60 * 60;
 /** Constants.pas DEFAULT_HEALTH, assigned to STARTHEALTH by the server. */
 export const SOLDAT_DEFAULT_HEALTH = 150;
 
@@ -199,11 +329,9 @@ const SOLDAT_VELOCITY_SCALE = 60;
 // SpriteParts stores these values as Pascal Single fields. Keep the public web
 // velocity in pixels/second, but round native particle values at their actual
 // binary32 assignment boundaries.
-const SOLDAT_GRAVITY_TICK = Math.fround(0.06);
 const SOLDAT_EULER_DAMPING = Math.fround(0.99);
 const SOLDAT_BULLET_EULER_DAMPING = Math.fround(0.99);
 const SOLDAT_BULLET_TIMEOUT_TICKS = 7 * 60;
-const STOCK_THROWN_KNIFE_MAX_INHERITED_SPEED_TICK = 1.5;
 const SOLDAT_MAX_TICK_VELOCITY = 11;
 const SOLDAT_RUN_SPEED = 0.118;
 const SOLDAT_RUN_SPEED_UP = SOLDAT_RUN_SPEED / 6;
@@ -224,6 +352,7 @@ const PLAYER_HIT_CENTER_Y = -12;
 const SOLDAT_SPRITE_COLLISION_RADIUS = 3;
 const SOLDAT_SLIDE_LIMIT = 0.2;
 const SOLDAT_RESPAWN_TICKS = 360;
+const SOLDAT_SPAS_SHELL_RELOAD_TICKS = 26;
 const GRENADE_SURFACE_COEF = 0.88;
 const POLY_TYPE_NORMAL = 0;
 const POLY_TYPE_ONLY_BULLETS = 1;
@@ -232,6 +361,7 @@ const POLY_TYPE_DOESNT = 3;
 const POLY_TYPE_ICE = 4;
 const POLY_TYPE_DEADLY = 5;
 const POLY_TYPE_BLOODY_DEADLY = 6;
+const POLY_TYPE_REGENERATES = 8;
 const POLY_TYPE_BOUNCY = 18;
 const POLY_TYPE_ONLY_FLAGGERS = 21;
 const POLY_TYPE_NOT_FLAGGERS = 22;
@@ -257,8 +387,62 @@ const SOLDAT_ANIMATION_DEFS: Record<
   proneMove: { frames: 28, speed: 2, loop: true },
   getUp: { frames: 25, speed: 1, loop: false },
   punch: { frames: 18, speed: 1, loop: false },
+  throw: { frames: 40, speed: 1, loop: false },
   throwWeapon: { frames: 26, speed: 1, loop: false },
 };
+
+export type SoldatAnimationPhase = {
+  animation: SoldatAnimationName;
+  frame: number;
+};
+
+/**
+ * Selects the whole POA frame visible between two sampled native poses.
+ * Soldat does not blend skeleton points between animation frames. A looping
+ * track may cross its last frame between snapshots, while an animation change
+ * is an instantaneous phase boundary and therefore selects the nearer sample.
+ */
+export function interpolateSoldatAnimationPhase(
+  before: SoldatAnimationPhase,
+  after: SoldatAnimationPhase,
+  amount: number,
+): SoldatAnimationPhase {
+  const fraction = clamp(amount, 0, 1);
+  const beforeDef = SOLDAT_ANIMATION_DEFS[before.animation];
+  const beforeFrame = clamp(Math.trunc(before.frame), 1, beforeDef.frames);
+
+  if (before.animation !== after.animation) {
+    const selected = fraction < 0.5 ? before : after;
+    const selectedDef = SOLDAT_ANIMATION_DEFS[selected.animation];
+    return {
+      animation: selected.animation,
+      frame: clamp(Math.trunc(selected.frame), 1, selectedDef.frames),
+    };
+  }
+
+  const afterFrame = clamp(Math.trunc(after.frame), 1, beforeDef.frames);
+  if (beforeDef.loop) {
+    const forwardFrames =
+      afterFrame >= beforeFrame
+        ? afterFrame - beforeFrame
+        : beforeDef.frames - beforeFrame + afterFrame;
+    const advancedFrames = Math.floor(forwardFrames * fraction);
+    return {
+      animation: before.animation,
+      frame: ((beforeFrame - 1 + advancedFrames) % beforeDef.frames) + 1,
+    };
+  }
+
+  const frameDelta = afterFrame - beforeFrame;
+  const advancedFrames =
+    frameDelta >= 0
+      ? Math.floor(frameDelta * fraction)
+      : Math.ceil(frameDelta * fraction);
+  return {
+    animation: before.animation,
+    frame: beforeFrame + advancedFrames,
+  };
+}
 
 export function jetFuelLimitForMap(map: Pick<PmsMap, "jetAmount">): number {
   return Math.max(0, Math.floor((119 * map.jetAmount) / 100));
@@ -279,6 +463,8 @@ export function createEmptyInput(): InputState {
     prone: false,
     jet: false,
     fire: false,
+    grenade: false,
+    reload: false,
     weaponIndex: 2,
     aimX: 0,
     aimY: 0,
@@ -325,6 +511,11 @@ export function createPlayer(
     reloadDuration: 0,
     reloadWeaponIndex: undefined,
     reloadAmmo: 0,
+    grenadeCanThrow: true,
+    grenadeThrowCompleted: false,
+    wasThrowingGrenade: false,
+    wasThrowingWeapon: false,
+    wasReloadingWeapon: false,
     kills: 0,
     deaths: 0,
     respawnCounter: 0,
@@ -334,6 +525,10 @@ export function createPlayer(
     bodyAnimation: "stand",
     bodyFrame: 1,
     bodyFrameTick: 0,
+    poseLegsFrame: 1,
+    poseBodyFrame: 1,
+    poseOffsetX: 0,
+    poseOffsetY: 0,
     forceX: 0,
     forceY: 0,
     simulationAccumulator: 0,
@@ -366,6 +561,14 @@ export function respawnPlayer(player: SimPlayer, map: PmsMap, team = player.team
   player.reloadDuration = 0;
   player.reloadWeaponIndex = undefined;
   player.reloadAmmo = 0;
+  player.reloadShellByShell = false;
+  player.grenadeCanThrow = true;
+  player.grenadeThrowCompleted = false;
+  player.grenadeThrowTick = undefined;
+  player.grenadeThrowFrame = undefined;
+  player.wasThrowingGrenade = false;
+  player.wasThrowingWeapon = false;
+  player.wasReloadingWeapon = false;
   player.respawnCounter = 0;
   player.legsAnimation = "stand";
   player.legsFrame = 1;
@@ -373,6 +576,10 @@ export function respawnPlayer(player: SimPlayer, map: PmsMap, team = player.team
   player.bodyAnimation = "stand";
   player.bodyFrame = 1;
   player.bodyFrameTick = 0;
+  player.poseLegsFrame = 1;
+  player.poseBodyFrame = 1;
+  player.poseOffsetX = 0;
+  player.poseOffsetY = 0;
   player.forceX = 0;
   player.forceY = 0;
   player.retainedPoint15X = undefined;
@@ -441,6 +648,7 @@ export function stepPlayer(
         options.controlsEnabled !== false,
         options.gostekAnimations,
         options.usesPunchAnimation === true,
+        options.actionInputsResolved === true,
       ) || respawned;
   }
   return respawned;
@@ -477,6 +685,10 @@ function ensureSoldatMovementState(player: SimPlayer): void {
   player.simulationAccumulator ??= 0;
   player.simulationTick ??= 0;
   player.direction ??= 1;
+  player.poseLegsFrame ??= player.legsFrame;
+  player.poseBodyFrame ??= player.bodyFrame;
+  player.poseOffsetX ??= 0;
+  player.poseOffsetY ??= 0;
 }
 
 function stepPlayerSoldatTick(
@@ -485,6 +697,7 @@ function stepPlayerSoldatTick(
   controlsEnabled: boolean,
   gostekAnimations: GostekAnimationLibrary | undefined,
   usesPunchAnimation: boolean,
+  actionInputsResolved: boolean,
 ): boolean {
   // ServerLoop increments MainTickCounter before sprite updates.
   player.simulationTick = (player.simulationTick ?? 0) + 1;
@@ -521,13 +734,30 @@ function stepPlayerSoldatTick(
     player.input.aimY = soldatSmallInt(
       player.input.aimY + webVelocityToSoldat(player.vy),
     );
-    applySoldatControls(player, controlDirection, usesPunchAnimation);
+    applySoldatControls(
+      player,
+      controlDirection,
+      usesPunchAnimation,
+      actionInputsResolved,
+    );
+  }
+  if (!controlsEnabled) {
+    finishGrenadeThrowIfComplete(player);
   }
   player.direction = player.input.aimX >= player.x ? 1 : -1;
+  // Sprites.pas rebuilds the skeleton from the Control-selected frame and the
+  // current particle origin before DoAnimation and map collision. Keep that
+  // exact visible phase separate from the post-tick simulation counters.
+  player.poseLegsFrame = player.legsFrame;
+  player.poseBodyFrame = player.bodyFrame;
+  const poseOriginX = player.x;
+  const poseOriginY = player.y;
   refreshRetainedPoint15(player, gostekAnimations);
   advanceSoldatAnimations(player);
 
   resolveSoldatPlayerMapCollision(player, map, oldPosition);
+  player.poseOffsetX = soldatSingle(poseOriginX - player.x);
+  player.poseOffsetY = soldatSingle(poseOriginY - player.y);
   if (controlsEnabled) {
     rechargeSoldatJets(player, map);
   }
@@ -545,7 +775,10 @@ function stepPlayerSoldatTick(
 
   player.fireCooldown = Math.max(0, player.fireCooldown - SOLDAT_TICK_SECONDS);
   const wasReloading = player.reloadTimer > 0;
-  player.reloadTimer = Math.max(0, player.reloadTimer - SOLDAT_TICK_SECONDS);
+  const nextReloadTimer = player.reloadTimer - SOLDAT_TICK_SECONDS;
+  player.reloadTimer = nextReloadTimer <= SOLDAT_TICK_SECONDS * 1e-9
+    ? 0
+    : nextReloadTimer;
   if (wasReloading && player.reloadTimer === 0) {
     finishReload(player);
   }
@@ -724,9 +957,13 @@ function applySoldatControls(
   player: SimPlayer,
   direction: -1 | 1,
   usesPunchAnimation: boolean,
+  actionInputsResolved: boolean,
 ): void {
   const networkInput = player.input;
-  const resolved = resolveConflictingDirections(player, networkInput);
+  const actionInput = actionInputsResolved
+    ? networkInput
+    : resolveConflictingActionInput(player, networkInput);
+  const resolved = resolveConflictingDirections(player, actionInput);
   player.input = resolved.input;
   try {
     // Control.pas starts Punch for both NOWEAPON and KNIFE while Fire is held.
@@ -738,6 +975,20 @@ function applySoldatControls(
     ) {
       setAnimation(player, "body", "punch", 1);
     }
+    // Control.pas:749-766 creates exactly one melee bullet on Punch frame 11.
+    // It then increments CurrFrame immediately so the same animation cannot
+    // produce another hit on the following Control invocation.
+    if (usesPunchAnimation && player.bodyAnimation === "punch" && player.bodyFrame === 11) {
+      const point16X = player.firePoint16X ?? player.retainedPoint16X ?? player.x;
+      const point16Y = player.firePoint16Y ?? player.retainedPoint16Y ?? player.y;
+      player.meleeStrikeTick = player.simulationTick;
+      player.meleeStrikeX = soldatSingle(point16X + 2 * direction);
+      player.meleeStrikeY = soldatSingle(point16Y + 3);
+      player.meleeStrikeDirection = direction;
+      player.bodyFrame = 12;
+      player.bodyFrameTick = 0;
+    }
+    applyGrenadeThrowControl(player);
     applyProneTransitions(player, direction);
     const input = player.input;
 
@@ -790,11 +1041,55 @@ function applySoldatControls(
     synchronizeRollAnimations(player);
     finishRollIfComplete(player, direction);
     finishPunchIfComplete(player);
+    finishGrenadeThrowIfComplete(player);
   } finally {
     // A network packet describes raw held keys. Native conflict handling
     // mutates only the current ControlSprite invocation, not the packet that is
     // reused if a datagram is lost.
     player.input = networkInput;
+  }
+}
+
+/** Sprites.pas TSprite.ThrowGrenade animation/latch and release-frame gate. */
+function applyGrenadeThrowControl(player: SimPlayer): void {
+  const input = player.input;
+  if (!input.grenade && player.bodyAnimation !== "throw") {
+    player.grenadeCanThrow = true;
+  }
+  const canThrow = player.grenadeCanThrow ?? true;
+  if (
+    canThrow &&
+    input.grenade &&
+    !isRollingAnimation(player.bodyAnimation)
+  ) {
+    if (player.bodyAnimation !== "throw") {
+      player.grenadeThrowCompleted = false;
+    }
+    setAnimation(player, "body", "throw", 1);
+  }
+  if (
+    player.bodyAnimation !== "throw" ||
+    player.grenadeThrowCompleted === true
+  ) return;
+  if (input.grenade && player.bodyFrame !== 36) return;
+
+  if (canThrow && player.bodyFrame > 14 && player.bodyFrame < 37) {
+    player.grenadeThrowTick = player.simulationTick;
+    player.grenadeThrowFrame = player.bodyFrame;
+  }
+  // A held key auto-releases at frame 36 and stays latched until E is lifted.
+  // An early key-up keeps Throw running: native retries the release gate on
+  // every valid frame, which makes a quick tap throw at the minimum frame 15.
+  if (input.grenade && player.bodyFrame === 36) {
+    player.grenadeCanThrow = false;
+  }
+}
+
+/** Marks a native Throw release as consumed while its remaining pose plays. */
+export function completeGrenadeThrow(player: SimPlayer): void {
+  player.grenadeThrowCompleted = true;
+  if (player.input.grenade) {
+    player.grenadeCanThrow = false;
   }
 }
 
@@ -808,6 +1103,64 @@ function finishPunchIfComplete(player: SimPlayer): void {
     // Stand for that body state, as it already does for completed rolls.
     setAnimation(player, "body", "stand", 1);
   }
+}
+
+function finishGrenadeThrowIfComplete(player: SimPlayer): void {
+  if (
+    player.bodyAnimation !== "throw" ||
+    player.bodyFrame !== SOLDAT_ANIMATION_DEFS.throw.frames
+  ) return;
+  player.bodyAnimation = "stand";
+  player.bodyFrame = 1;
+  player.bodyFrameTick = 0;
+  player.bodyAnimationSpeed = undefined;
+  player.grenadeThrowCompleted = false;
+}
+
+/**
+ * Control.pas' local-input priority for ThrowNade, ThrowWeapon, and Reload.
+ * ChangeWeapon is omitted because this port selects owned slots directly.
+ */
+export function resolveConflictingActionInput<T extends InputState>(
+  history: Pick<
+    SimPlayer,
+    "wasThrowingGrenade" | "wasThrowingWeapon" | "wasReloadingWeapon"
+  >,
+  input: T,
+): T {
+  const conflictCount = (): number =>
+    Number(input.grenade) + Number(input.throwWeapon) + Number(input.reload);
+  if (conflictCount() <= 1) {
+    history.wasThrowingGrenade = input.grenade;
+    history.wasThrowingWeapon = input.throwWeapon;
+    history.wasReloadingWeapon = input.reload;
+    return input;
+  }
+
+  const resolved = { ...input };
+  if (history.wasThrowingGrenade) {
+    resolved.grenade = false;
+  } else if (history.wasThrowingWeapon) {
+    resolved.throwWeapon = false;
+  } else if (history.wasReloadingWeapon) {
+    resolved.reload = false;
+  }
+
+  const stillConflicting = (): boolean =>
+    Number(resolved.grenade) +
+      Number(resolved.throwWeapon) +
+      Number(resolved.reload) >
+    1;
+  while (stillConflicting()) {
+    if (resolved.reload) {
+      resolved.reload = false;
+    } else if (resolved.throwWeapon) {
+      resolved.throwWeapon = false;
+    } else {
+      resolved.grenade = false;
+    }
+  }
+  return resolved;
 }
 
 function resolveConflictingDirections(
@@ -1087,7 +1440,10 @@ function applyVerticalJumpControl(player: SimPlayer): void {
   }
 
   if (player.legsAnimation === "jump") {
-    if (player.legsFrame > 8 && player.legsFrame < 15) {
+    // Keep Soldat's six identical JUMPSPEED impulses and all underlying Euler
+    // physics, but begin them three animation frames earlier. The stock 9..14
+    // window adds 133 ms of crouch latency before any upward response.
+    if (player.legsFrame > 5 && player.legsFrame < 12) {
       player.forceY = soldatSingle(-SOLDAT_JUMP_SPEED);
     }
     if (player.legsFrame === SOLDAT_ANIMATION_DEFS.jump.frames) {
@@ -1209,6 +1565,9 @@ function setAnimation(
   if (player.bodyAnimation === animation) {
     return;
   }
+  if (player.bodyAnimation === "throw") {
+    return;
+  }
   if (player.bodyAnimation === "throwWeapon" && player.input.throwWeapon) {
     return;
   }
@@ -1267,15 +1626,65 @@ export function switchWeapon(
   player.reloadDuration = 0;
   player.reloadWeaponIndex = undefined;
   player.reloadAmmo = 0;
+  player.reloadShellByShell = false;
   ensureAmmo(player, weapons[weaponIndex]);
   return true;
 }
 
+/** Control.pas gates ThrowWeapon against roll states and early Change frames. */
+export function canBeginWeaponThrow(
+  player: { health: number; bodyAnimation: string; bodyFrame: number },
+  weaponName: string,
+): boolean {
+  const animation = player.bodyAnimation;
+  return player.health > 0 &&
+    animation !== "roll" &&
+    animation !== "rollBack" &&
+    (animation !== "change" || player.bodyFrame > 25) &&
+    weaponName !== "Punch" &&
+    weaponName !== "Rambo Bow" &&
+    weaponName !== "Flamed Arrows";
+}
+
 export function startReload(player: SimPlayer, weapon: WeaponDefinition): void {
-  player.reloadDuration = reloadSeconds(weapon);
+  player.reloadShellByShell = weapon.name === "Spas-12";
+  player.reloadDuration = player.reloadShellByShell
+    ? Math.max(0, player.fireCooldown) + SOLDAT_SPAS_SHELL_RELOAD_TICKS / 60
+    : reloadSeconds(weapon);
   player.reloadTimer = player.reloadDuration;
   player.reloadWeaponIndex = weapon.index;
   player.reloadAmmo = weapon.ammo;
+}
+
+/**
+ * Control.pas' manual-reload branch. Ordinary weapons discard the remaining
+ * clip as soon as reload is committed; SPAS retains its shells because the
+ * native shotgun reload can be interrupted between shell insertions.
+ */
+export function beginManualReload(
+  player: SimPlayer,
+  weapon: WeaponDefinition,
+): boolean {
+  const ammo = ensureAmmo(player, weapon);
+  const animationBlocksReload =
+    weapon.name !== "Chainsaw" &&
+    (player.bodyAnimation === "roll" ||
+      player.bodyAnimation === "rollBack" ||
+      player.bodyAnimation === "throwWeapon");
+  if (
+    player.health <= 0 ||
+    player.reloadTimer > 0 ||
+    weapon.reloadTimeTicks <= 3 ||
+    ammo >= weapon.ammo ||
+    animationBlocksReload
+  ) {
+    return false;
+  }
+  if (weapon.name !== "Spas-12") {
+    player.ammoByWeapon[weapon.index] = 0;
+  }
+  startReload(player, weapon);
+  return true;
 }
 
 export function reloadProgressForPlayer(player: SimPlayer): number {
@@ -1309,10 +1718,27 @@ export function stepProjectile(
   projectile: SimProjectile,
   map: PmsMap,
   dt: number,
+  knifeOptions: Pick<ThrownKnifeTickOptions, "ownerTeam"> = {},
 ): boolean {
+  const nativeTick =
+    Math.abs(dt - SOLDAT_TICK_SECONDS) < SOLDAT_TICK_SECONDS * 1e-9;
+  if (
+    projectile.bulletStyle === 13 &&
+    nativeTick
+  ) {
+    return stepThrownKnifeTick(projectile, map, [], {}, knifeOptions).alive;
+  }
+  const tickStart = soldatVector(projectile.x, projectile.y);
+  const oldPosition = soldatVector(projectile.previousX, projectile.previousY);
+  const timeoutTicksBefore = Math.max(0, Math.round(projectile.ttl * 60));
+  projectile.explosionX = undefined;
+  projectile.explosionY = undefined;
   projectile.ttl -= dt;
   projectile.previousX = projectile.x;
   projectile.previousY = projectile.y;
+  projectile.collisionVX = projectile.vx;
+  projectile.collisionVY = projectile.vy;
+  projectile.collisionHitMultiply = projectile.hitMultiply;
   if (projectile.bulletStyle === 13 && projectile.damagePerSpeedTick !== undefined) {
     // CheckSpriteCollision runs before BulletParts Euler. Knife damage uses
     // the velocity entering this tick, rather than its launch velocity.
@@ -1352,7 +1778,7 @@ export function stepProjectile(
   }
   if (
     projectile.bulletStyle === 13 &&
-    Math.abs(dt - SOLDAT_TICK_SECONDS) < SOLDAT_TICK_SECONDS * 1e-9
+    nativeTick
   ) {
     // Parts.pas Euler order for BulletParts: add gravity, move with the
     // undamped velocity, then retain 99% velocity for the next 60 Hz tick.
@@ -1371,13 +1797,61 @@ export function stepProjectile(
     vyTick = Math.fround(vyTick * SOLDAT_BULLET_EULER_DAMPING);
     projectile.vx = vxTick * SOLDAT_VELOCITY_SCALE;
     projectile.vy = vyTick * SOLDAT_VELOCITY_SCALE;
+  } else if (nativeTick) {
+    const velocityTick = soldatVector(
+      webVelocityToSoldat(projectile.collisionVX),
+      webVelocityToSoldat(projectile.collisionVY),
+    );
+    const barrier = projectile.explosionKind
+      ? traceNativeExplosiveBarrier(
+        projectile,
+        map,
+        tickStart,
+        oldPosition,
+        velocityTick,
+        timeoutTicksBefore,
+        knifeOptions.ownerTeam ?? 0,
+      )
+      : undefined;
+    if (barrier) {
+      // CheckMapCollision/CheckColliderCollision run before BulletParts Euler.
+      // Retain the trace contact for the later sprite ordering pass, while the
+      // explicit origin preserves the different Pos used by native Hit().
+      projectile.x = barrier.contact.x;
+      projectile.y = barrier.contact.y;
+      setProjectileExplosionPosition(projectile, barrier.explosion);
+      return false;
+    }
+
+    // All native bullets share BulletParts' gravity and 0.99 Euler damping.
+    // Collision uses the retained pre-Euler velocity above; movement stores
+    // the damped value for the following tick's damage calculation.
+    let vxTick = soldatSingle(webVelocityToSoldat(projectile.vx));
+    let vyTick = soldatSingle(webVelocityToSoldat(projectile.vy));
+    vyTick = soldatSingle(
+      vyTick + soldatSingle(SOLDAT_BULLET_GRAVITY_TICK * projectile.gravityScale),
+    );
+    projectile.x = soldatSingle(projectile.x + vxTick);
+    projectile.y = soldatSingle(projectile.y + vyTick);
+    vxTick = soldatSingle(vxTick * SOLDAT_BULLET_EULER_DAMPING);
+    vyTick = soldatSingle(vyTick * SOLDAT_BULLET_EULER_DAMPING);
+    projectile.vx = soldatVelocityToWeb(vxTick);
+    projectile.vy = soldatVelocityToWeb(vyTick);
   } else {
     projectile.vy += GRAVITY * projectile.gravityScale * dt;
     projectile.x += projectile.vx * dt;
     projectile.y += projectile.vy * dt;
   }
 
+  degradeProjectileDamageByDistance(projectile);
+
   if (projectile.ttl <= 0) {
+    if (projectile.explosionKind) {
+      // Bullets.pas:610-635 decrements TimeOut and calls Hit before the server's
+      // BulletParts.DoEulerTimeStep. The advanced x/y still represents the
+      // sprite collision ray for this final tick; only the blast stays at Pos.
+      setProjectileExplosionPosition(projectile, tickStart);
+    }
     return false;
   }
 
@@ -1417,6 +1891,9 @@ export function stepProjectile(
         bounceProjectile(projectile, polygon);
         return true;
       }
+      if (projectile.explosionKind) {
+        setLegacyMapExplosionPosition(projectile);
+      }
       return false;
     }
   }
@@ -1424,13 +1901,622 @@ export function stepProjectile(
   return true;
 }
 
+type NativeExplosiveBarrier = {
+  contact: Vec2;
+  explosion: Vec2;
+  orderDistance: number;
+};
+
+/**
+ * The native bullet collision pass traces one full pre-Euler velocity from the
+ * current BulletParts.Pos. Map contacts are sampled in <=2.5px increments,
+ * while colliders use Calc.pas LineCircleCollision (Bullets.pas:1093-1107 and
+ * 2020-2043). A collider at the same or shorter distance supersedes the map.
+ */
+function traceNativeExplosiveBarrier(
+  projectile: SimProjectile,
+  map: PmsMap,
+  position: Vec2,
+  oldPosition: Vec2,
+  velocityTick: Vec2,
+  timeoutTicksBefore: number,
+  ownerTeam: TeamId,
+): NativeExplosiveBarrier | undefined {
+  let mapBarrier: NativeExplosiveBarrier | undefined;
+
+  // FRAGNADE bounces from polygons. M79/FLAMEARROW/LAW use Pos - Velocity
+  // while invoking Hit; CLUSTER invokes Hit at the unmodified tick start.
+  if (projectile.bulletStyle !== 2) {
+    const detectionSteps = Math.max(
+      1,
+      Math.trunc(Math.max(Math.abs(velocityTick.x), Math.abs(velocityTick.y)) / 2.5),
+    );
+    const step = soldatVector(
+      velocityTick.x / detectionSteps,
+      velocityTick.y / detectionSteps,
+    );
+    mapSearch:
+    for (let index = 0; index < detectionSteps; index += 1) {
+      const sample = soldatVector(
+        position.x + index * step.x,
+        position.y + index * step.y,
+      );
+      for (const polygon of map.polygons) {
+        if (
+          !collidesWithProjectile(polygon.type) ||
+          !soldatBulletTeamCollides(polygon.type, ownerTeam) ||
+          !soldatPointInPolygonEdges(sample, polygon, soldatPolygonData(polygon))
+        ) {
+          continue;
+        }
+        const explosion = [4, 8, 12].includes(projectile.bulletStyle)
+          ? soldatSubtract(sample, velocityTick)
+          : position;
+        mapBarrier = {
+          contact: sample,
+          explosion,
+          orderDistance: soldatDistance(sample, oldPosition),
+        };
+        break mapSearch;
+      }
+    }
+  }
+
+  // FRAGNADE ignores collider contact for its first two source ticks. Every
+  // other explosive style calls Hit at the unchanged BulletParts.Pos.
+  const colliderCanTerminate =
+    projectile.bulletStyle !== 2 || timeoutTicksBefore < 3 * 60 - 2;
+  if (!colliderCanTerminate) return mapBarrier;
+  const end = soldatAdd(position, velocityTick);
+  for (const collider of map.colliders) {
+    if (!collider.active) continue;
+    const contact = soldatLineCircleCollision(
+      position,
+      end,
+      soldatVector(collider.x, collider.y),
+      soldatSingle(collider.radius / 1.7),
+    );
+    if (!contact) continue;
+    const orderDistance = soldatDistance(contact, oldPosition);
+    // CheckColliderCollision accepts equality, so a collider wins the tie.
+    if (mapBarrier && orderDistance > mapBarrier.orderDistance) return mapBarrier;
+    return { contact, explosion: position, orderDistance };
+  }
+  return mapBarrier;
+}
+
+function setProjectileExplosionPosition(projectile: SimProjectile, position: Vec2): void {
+  projectile.explosionX = soldatSingle(position.x);
+  projectile.explosionY = soldatSingle(position.y);
+}
+
+function setLegacyMapExplosionPosition(projectile: SimProjectile): void {
+  if ([4, 8, 12].includes(projectile.bulletStyle)) {
+    // Bullets.pas:1250-1325: the map branch calls Hit at sampled Pos - the
+    // complete pre-Euler Velocity, not at the polygon contact retained later.
+    setProjectileExplosionPosition(projectile, {
+      x: projectile.x - webVelocityToSoldat(projectile.collisionVX ?? projectile.vx),
+      y: projectile.y - webVelocityToSoldat(projectile.collisionVY ?? projectile.vy),
+    });
+    return;
+  }
+  setProjectileExplosionPosition(projectile, {
+    x: projectile.previousX,
+    y: projectile.previousY,
+  });
+}
+
+/** BulletParts.Pos used by ExplosionHit and its sound/spark side effects. */
+export function projectileExplosionPosition(projectile: SimProjectile): Vec2 {
+  return {
+    x: projectile.explosionX ?? projectile.x,
+    y: projectile.explosionY ?? projectile.y,
+  };
+}
+
+function degradeProjectileDamageByDistance(projectile: SimProjectile): void {
+  if (
+    projectile.hitMultiply === undefined ||
+    projectile.initialX === undefined ||
+    projectile.initialY === undefined ||
+    ["Barret M82A1", "Barrett M82A1", "M79", "Combat Knife", "M72 LAW"].includes(
+      projectile.weaponName,
+    )
+  ) return;
+  const remainingTicks = Math.max(0, Math.round(projectile.ttl * 60));
+  if (remainingTicks % 6 !== 0) return;
+  const count = projectile.damageDegradeCount ?? 0;
+  const threshold = count === 0 ? 500 : count === 1 ? 900 : Infinity;
+  if (
+    Math.hypot(
+      projectile.x - projectile.initialX,
+      projectile.y - projectile.initialY,
+    ) > threshold
+  ) {
+    projectile.hitMultiply = soldatSingle(projectile.hitMultiply * 0.5);
+    projectile.damageDegradeCount = count + 1;
+  }
+}
+
+type ThrownKnifeBarrier = {
+  kind: "map" | "collider";
+  contact: Vec2;
+  orderDistance: number;
+  pickupPosition: Vec2;
+};
+
+/**
+ * One complete native THROWNKNIFE tick. Bullets.pas traces map, colliders and
+ * the seven Gostek body circles using the stored pre-Euler velocity; timeout,
+ * distance degradation, gravity, motion and damping happen only afterward.
+ */
+export function stepThrownKnifeTick(
+  projectile: SimProjectile,
+  map: PmsMap,
+  players: Iterable<SimPlayer>,
+  animations: GostekAnimationLibrary,
+  options: ThrownKnifeTickOptions = {},
+): ThrownKnifeTickOutcome {
+  const position = soldatVector(projectile.x, projectile.y);
+  const oldPosition = soldatVector(projectile.previousX, projectile.previousY);
+  const velocityTick = soldatVector(
+    webVelocityToSoldat(projectile.vx),
+    webVelocityToSoldat(projectile.vy),
+  );
+  const timeoutFromSeconds = Math.max(
+    0,
+    Math.round(projectile.ttl * SOLDAT_VELOCITY_SCALE),
+  );
+  const timeoutBefore = projectile.timeoutTicks === undefined ||
+    (projectile.timeoutTicks <= 0 && timeoutFromSeconds > 0)
+    ? timeoutFromSeconds
+    : projectile.timeoutTicks;
+  projectile.timeoutTicks = timeoutBefore;
+  if (projectile.damagePerSpeedTick !== undefined) {
+    projectile.damage = soldatSingle(
+      soldatVectorLength(velocityTick) * projectile.damagePerSpeedTick,
+    );
+  }
+
+  const terminal = thrownKnifeBoundsTermination(position, map);
+  if (terminal) {
+    return {
+      alive: false,
+      termination: terminal,
+      impactVelocityTick: velocityTick,
+    };
+  }
+
+  const mapTrace = traceThrownKnifeMapBarrier(
+    position,
+    oldPosition,
+    velocityTick,
+    map,
+    options.ownerTeam ?? 0,
+  );
+  if (mapTrace.terminal) {
+    return {
+      alive: false,
+      termination: mapTrace.terminal,
+      impactVelocityTick: velocityTick,
+    };
+  }
+  let barrier = mapTrace.barrier;
+  const colliderBarrier = traceThrownKnifeColliderBarrier(
+    position,
+    oldPosition,
+    velocityTick,
+    map,
+  );
+  if (colliderBarrier && (!barrier || colliderBarrier.orderDistance <= barrier.orderDistance)) {
+    barrier = colliderBarrier;
+  }
+
+  const playerContact = traceThrownKnifePlayerContact(
+    projectile,
+    position,
+    oldPosition,
+    velocityTick,
+    timeoutBefore,
+    players,
+    animations,
+    barrier?.orderDistance,
+  );
+  if (playerContact) {
+    const player = playerContact.player;
+    const push = options.weaponPush ?? 0.12;
+    player.forceX = soldatSingle(
+      (player.forceX ?? 0) + soldatSingle(velocityTick.x * push),
+    );
+    player.forceY = soldatSingle(
+      (player.forceY ?? 0) + soldatSingle(velocityTick.y * push),
+    );
+    const ownerHit = player.id === projectile.ownerId;
+    const damageAllowed = (options.canDamage?.(player) ?? true) || ownerHit;
+    let killed = false;
+    if (damageAllowed) {
+      player.health = soldatSingle(player.health - projectile.damage);
+      if (player.health <= 0) {
+        beginPlayerDeath(player);
+        killed = true;
+      }
+    }
+    const hit: ProjectileHit = {
+      playerId: player.id,
+      damaged: damageAllowed,
+      killed,
+      x: playerContact.point.x,
+      y: playerContact.point.y,
+      bodyPart: playerContact.bodyPart,
+    };
+    return {
+      alive: false,
+      termination: "player",
+      hit,
+      // Bullets.pas creates the Thing at BulletParts.Pos, not the circle hit.
+      pickupPosition: position,
+      impactVelocityTick: velocityTick,
+    };
+  }
+
+  if (barrier) {
+    return {
+      alive: false,
+      termination: barrier.kind,
+      pickupPosition: barrier.pickupPosition,
+      impactVelocityTick: velocityTick,
+    };
+  }
+
+  const timeoutTicks = timeoutBefore - 1;
+  projectile.timeoutTicks = timeoutTicks;
+  projectile.ttl = Math.max(0, timeoutTicks) / SOLDAT_VELOCITY_SCALE;
+  if (timeoutTicks <= 0) {
+    return {
+      alive: false,
+      termination: "timeout",
+      impactVelocityTick: velocityTick,
+    };
+  }
+
+  if (
+    projectile.damagePerSpeedTick !== undefined &&
+    projectile.knifeLaunchX !== undefined &&
+    projectile.knifeLaunchY !== undefined &&
+    timeoutTicks % 6 === 0
+  ) {
+    const degradation = projectile.knifeDamageDegradeCount ?? 0;
+    const distance = soldatDistance(
+      position,
+      soldatVector(projectile.knifeLaunchX, projectile.knifeLaunchY),
+    );
+    const threshold = degradation === 0 ? 500 : degradation === 1 ? 900 : Infinity;
+    if (distance > threshold) {
+      projectile.damagePerSpeedTick *= 0.5;
+      projectile.knifeDamageDegradeCount = degradation + 1;
+    }
+  }
+
+  const gravityTick = projectile.bulletStyle === 13
+    ? SOLDAT_BULLET_GRAVITY_TICK
+    : soldatSingle(
+      (GRAVITY * projectile.gravityScale) /
+        (SOLDAT_VELOCITY_SCALE * SOLDAT_VELOCITY_SCALE),
+    );
+  const eulerVY = soldatSingle(velocityTick.y + gravityTick);
+  projectile.previousX = position.x;
+  projectile.previousY = position.y;
+  projectile.x = soldatSingle(position.x + velocityTick.x);
+  projectile.y = soldatSingle(position.y + eulerVY);
+  projectile.vx = soldatVelocityToWeb(
+    soldatSingle(velocityTick.x * SOLDAT_BULLET_EULER_DAMPING),
+  );
+  projectile.vy = soldatVelocityToWeb(
+    soldatSingle(eulerVY * SOLDAT_BULLET_EULER_DAMPING),
+  );
+  return {
+    alive: true,
+    termination: "none",
+    impactVelocityTick: velocityTick,
+  };
+}
+
+function thrownKnifeBoundsTermination(
+  position: Vec2,
+  map: PmsMap,
+): "bounds" | undefined {
+  // Synthetic unit-test maps omit a sector grid. Real PMS maps always have it.
+  if (map.sectorsDivision <= 0 || map.sectorsNum <= 0) return undefined;
+  const bound = map.sectorsNum * map.sectorsDivision - 10;
+  return Math.abs(position.x) > bound || Math.abs(position.y) > bound
+    ? "bounds"
+    : undefined;
+}
+
+function traceThrownKnifeMapBarrier(
+  position: Vec2,
+  oldPosition: Vec2,
+  velocityTick: Vec2,
+  map: PmsMap,
+  ownerTeam: TeamId,
+): { barrier?: ThrownKnifeBarrier; terminal?: "sectorExit" } {
+  if (map.sectorsDivision <= 0 || map.sectors.length === 0) return {};
+  const largestVelocity = Math.max(Math.abs(velocityTick.x), Math.abs(velocityTick.y));
+  const detail = Math.max(1, Math.trunc(largestVelocity / 2.5));
+  // Vec2Scale receives `1 / DetAcc` through a Single parameter before it
+  // multiplies either velocity component.
+  const detailReciprocal = soldatSingle(1 / detail);
+  const step = scaleVector(velocityTick, detailReciprocal);
+  for (let sampleIndex = 0; sampleIndex < detail; sampleIndex += 1) {
+    const sample = soldatVector(
+      position.x + sampleIndex * step.x,
+      position.y + sampleIndex * step.y,
+    );
+    const sectorX = soldatRound(sample.x / map.sectorsDivision);
+    const sectorY = soldatRound(sample.y / map.sectorsDivision);
+    if (
+      sectorX < -map.sectorsNum || sectorX > map.sectorsNum ||
+      sectorY < -map.sectorsNum || sectorY > map.sectorsNum
+    ) {
+      return { terminal: "sectorExit" };
+    }
+    const sector = sectorAt(map, sectorX, sectorY);
+    if (!sector) continue;
+    for (const polygonNumber of sector.polygons) {
+      const polygon = map.polygons[polygonNumber - 1];
+      if (!polygon || !soldatBulletTeamCollides(polygon.type, ownerTeam)) continue;
+      if (!collidesWithProjectile(polygon.type)) continue;
+      const data = soldatPolygonData(polygon);
+      if (!soldatPointInPolygonEdges(sample, polygon, data)) continue;
+      return {
+        barrier: {
+          kind: "map",
+          contact: sample,
+          orderDistance: soldatDistance(sample, oldPosition),
+          pickupPosition: soldatVector(
+            sample.x - velocityTick.x,
+            sample.y - velocityTick.y,
+          ),
+        },
+      };
+    }
+  }
+  return {};
+}
+
+function soldatBulletTeamCollides(polygonType: number, team: TeamId): boolean {
+  if (polygonType === 10 || polygonType === 11) {
+    return team === 1 && polygonType === 10;
+  }
+  // Preserve the stock source's historical BLUE/YELLOW comparison typo.
+  if (polygonType === 12 || polygonType === 13) {
+    return false;
+  }
+  if (polygonType === 14 || polygonType === 15) {
+    return team === 3 && polygonType === 14;
+  }
+  if (polygonType === 16 || polygonType === 17) {
+    return team === 4 && polygonType === 16;
+  }
+  if (polygonType === 23) return false;
+  return true;
+}
+
+function traceThrownKnifeColliderBarrier(
+  position: Vec2,
+  oldPosition: Vec2,
+  velocityTick: Vec2,
+  map: PmsMap,
+): ThrownKnifeBarrier | undefined {
+  const end = soldatVector(position.x + velocityTick.x, position.y + velocityTick.y);
+  let closest: ThrownKnifeBarrier | undefined;
+  for (const collider of map.colliders) {
+    if (!collider.active) continue;
+    const contact = soldatLineCircleCollision(
+      position,
+      end,
+      soldatVector(collider.x, collider.y),
+      soldatSingle(collider.radius / 1.7),
+    );
+    if (!contact) continue;
+    const orderDistance = soldatDistance(contact, oldPosition);
+    if (closest && closest.orderDistance <= orderDistance) continue;
+    closest = {
+      kind: "collider",
+      contact,
+      orderDistance,
+      pickupPosition: soldatVector(
+        contact.x - velocityTick.x,
+        contact.y - velocityTick.y,
+      ),
+    };
+  }
+  return closest;
+}
+
+type ThrownKnifePlayerContact = {
+  player: SimPlayer;
+  bodyPart: number;
+  point: Vec2;
+};
+
+function traceThrownKnifePlayerContact(
+  projectile: SimProjectile,
+  position: Vec2,
+  oldPosition: Vec2,
+  velocityTick: Vec2,
+  timeoutBefore: number,
+  players: Iterable<SimPlayer>,
+  animations: GostekAnimationLibrary,
+  maximumOrderDistance: number | undefined,
+): ThrownKnifePlayerContact | undefined {
+  const end = soldatVector(position.x + velocityTick.x, position.y + velocityTick.y);
+  const candidates = [...players]
+    .filter((player) => player.health > 0)
+    .filter((player) => player.id !== projectile.ownerId || timeoutBefore < 400)
+    .sort((left, right) => {
+      const leftDistance = soldatSquaredDistance(left, position);
+      const rightDistance = soldatSquaredDistance(right, position);
+      return leftDistance - rightDistance;
+    });
+  const bodyParts = [12, 11, 10, 6, 5, 4, 3] as const;
+  for (const player of candidates) {
+    const pose = composeGostekSkeleton({
+      origin: {
+        x: player.x + player.poseOffsetX,
+        y: player.y + player.poseOffsetY,
+      },
+      aim: { x: player.input.aimX, y: player.input.aimY },
+      direction: player.direction ?? (player.input.aimX >= player.x ? 1 : -1),
+      position: gostekPositionForLegsAnimation(player.legsAnimation),
+      legs: { animation: player.legsAnimation, frame: player.poseLegsFrame },
+      body: { animation: player.bodyAnimation, frame: player.poseBodyFrame },
+    }, animations);
+    let closestDistance = Number.POSITIVE_INFINITY;
+    let closestBodyPart: number | undefined;
+    let closestPoint: Vec2 | undefined;
+    for (const bodyPart of bodyParts) {
+      const bodyPoint = pose.points[bodyPart - 1];
+      const center = soldatVector(bodyPoint.x - 2, bodyPoint.y);
+      const contact = soldatLineCircleCollision(position, end, center, 7);
+      if (!contact) continue;
+      const distanceSquared = soldatSquaredDistance(contact, position);
+      if (distanceSquared < closestDistance) {
+        closestDistance = distanceSquared;
+        closestBodyPart = bodyPart;
+        closestPoint = contact;
+      }
+    }
+    if (closestBodyPart === undefined || !closestPoint) continue;
+    const orderDistance = soldatDistance(closestPoint, oldPosition);
+    if (maximumOrderDistance !== undefined && orderDistance > maximumOrderDistance) {
+      break;
+    }
+    return { player, bodyPart: closestBodyPart, point: closestPoint };
+  }
+  return undefined;
+}
+
+/** Calc.pas LineCircleCollision, including its endpoint-before-intersection rules. */
+export function soldatLineCircleCollision(
+  start: Vec2,
+  end: Vec2,
+  center: Vec2,
+  radius: number,
+): Vec2 | undefined {
+  const radiusSquared = soldatSingle(radius * radius);
+  const startDistance = soldatSquaredDistance(start, center);
+  if (startDistance <= radiusSquared) return soldatVector(start.x, start.y);
+  const endDistance = soldatSquaredDistance(end, center);
+  if (endDistance <= radiusSquared) return soldatVector(end.x, end.y);
+  let line1 = soldatVector(start.x, start.y);
+  let line2 = soldatVector(end.x, end.y);
+  let circle = soldatVector(center.x, center.y);
+  let diffX = soldatSingle(line2.x - line1.x);
+  let diffY = soldatSingle(line2.y - line1.y);
+  if (Math.abs(diffX) < 0.00001 && Math.abs(diffY) < 0.00001) return undefined;
+
+  const flipped = Math.abs(diffY) > Math.abs(diffX);
+  if (flipped) {
+    line1 = soldatVector(line1.y, line1.x);
+    line2 = soldatVector(line2.y, line2.x);
+    circle = soldatVector(circle.y, circle.x);
+    const temporary = diffX;
+    diffX = diffY;
+    diffY = temporary;
+  }
+
+  const slope = soldatSingle(diffY / diffX);
+  const intercept = soldatSingle(line1.y - slope * line1.x);
+  const coefficientA = soldatSingle(slope * slope + 1);
+  const coefficientB = soldatSingle(
+    2 * (slope * intercept - slope * circle.y - circle.x),
+  );
+  const coefficientC = soldatSingle(
+    circle.y * circle.y - radiusSquared + circle.x * circle.x -
+      2 * intercept * circle.y + intercept * intercept,
+  );
+  const discriminant = soldatSingle(
+    coefficientB * coefficientB - 4 * coefficientA * coefficientC,
+  );
+  if (discriminant < 0) return undefined;
+
+  const minimumX = Math.min(line1.x, line2.x);
+  const maximumX = Math.max(line1.x, line2.x);
+  const minimumY = Math.min(line1.y, line2.y);
+  const maximumY = Math.max(line1.y, line2.y);
+  const squareRoot = soldatSingle(Math.sqrt(discriminant));
+  const denominator = soldatSingle(2 * coefficientA);
+  const intersections: Vec2[] = [];
+  for (const sign of [-1, 1] as const) {
+    const x = soldatSingle(
+      (-coefficientB + sign * squareRoot) / denominator,
+    );
+    const y = soldatSingle(slope * x + intercept);
+    if (x < minimumX || x > maximumX || y < minimumY || y > maximumY) continue;
+    intersections.push(flipped ? soldatVector(y, x) : soldatVector(x, y));
+  }
+  if (intersections.length === 0) return undefined;
+  if (
+    intersections.length === 2 &&
+    soldatSquaredDistance(intersections[0], start) >
+      soldatSquaredDistance(intersections[1], start)
+  ) {
+    return intersections[1];
+  }
+  return intersections[0];
+}
+
+function soldatSquaredDistance(left: Vec2, right: Vec2): number {
+  const dx = left.x - right.x;
+  const dy = left.y - right.y;
+  return soldatSingle(dx * dx + dy * dy);
+}
+
+function soldatVectorLength(vector: Vec2): number {
+  return soldatSingle(Math.sqrt(vector.x * vector.x + vector.y * vector.y));
+}
+
+function soldatDistance(left: Vec2, right: Vec2): number {
+  return soldatVectorLength(soldatVector(left.x - right.x, left.y - right.y));
+}
+
 /** Predicts when an unacknowledged local projectile first reaches terrain. */
 export function projectileMapCollisionAgeTicks(
   projectile: SimProjectile,
   map: PmsMap,
   maximumTicks: number,
+  ownerTeam: TeamId = 0,
 ): number | undefined {
   const simulated = { ...projectile };
+  if (simulated.bulletStyle === 13) {
+    for (let tick = 0; tick < maximumTicks; tick += 1) {
+      const start = soldatVector(simulated.x, simulated.y);
+      const velocity = soldatVector(
+        webVelocityToSoldat(simulated.vx),
+        webVelocityToSoldat(simulated.vy),
+      );
+      const outcome = stepThrownKnifeTick(simulated, map, [], {}, { ownerTeam });
+      if (outcome.alive) continue;
+      if (
+        (outcome.termination === "map" || outcome.termination === "collider") &&
+        outcome.pickupPosition
+      ) {
+        const contact = soldatVector(
+          outcome.pickupPosition.x + velocity.x,
+          outcome.pickupPosition.y + velocity.y,
+        );
+        return tick + clamp(
+          Math.hypot(contact.x - start.x, contact.y - start.y) /
+            Math.max(1e-9, Math.hypot(velocity.x, velocity.y)),
+          0,
+          1,
+        );
+      }
+      return undefined;
+    }
+    return undefined;
+  }
   const collisionFreeMap = { ...map, polygons: [] };
   for (let tick = 0; tick < maximumTicks; tick += 1) {
     const startX = simulated.x;
@@ -1494,11 +2580,27 @@ export function spawnProjectile(
   map: PmsMap,
   fireId = 0,
 ): SimProjectile[] {
-  if (owner.fireCooldown > 0 || owner.reloadTimer > 0 || owner.health <= 0) {
+  // NOWEAPON and Combat Knife never enter TSprite.Fire. Control.pas creates
+  // their one-tick melee bullet from Punch frame 11 instead.
+  if (usesPunchAttack(weapon)) {
+    return [];
+  }
+  if (owner.fireCooldown > 0 || owner.health <= 0) {
     return [];
   }
 
   const ammoInClip = ensureAmmo(owner, weapon);
+  const interruptsSpasReload =
+    weapon.name === "Spas-12" &&
+    owner.reloadShellByShell === true &&
+    owner.reloadTimer > 0 &&
+    ammoInClip > 0;
+  if (owner.reloadTimer > 0 && !interruptsSpasReload) {
+    return [];
+  }
+  if (interruptsSpasReload) {
+    clearReloadState(owner);
+  }
   if (ammoInClip <= 0) {
     startReload(owner, weapon);
     return [];
@@ -1514,7 +2616,6 @@ export function spawnProjectile(
   const pellets = weapon.bulletStyle === 3 ? 6 : 1;
   const projectiles: SimProjectile[] = [];
   const spread = weapon.bulletSpread + movementSpread(owner, weapon);
-  const baseDamage = damageToHealth(weapon) / Math.sqrt(pellets);
   const sourceVelocityX = owner.fireVelocityX ?? owner.vx;
   const sourceVelocityY = owner.fireVelocityY ?? owner.vy;
 
@@ -1545,6 +2646,13 @@ export function spawnProjectile(
       fireGeometry.origin.y + velocityTickY * originVelocityScale,
     );
     const style = projectileStyle(weapon);
+    const speedTick = Math.hypot(velocityTickX, velocityTickY);
+    const directImpactModifier =
+      weapon.bulletStyle === 4 ||
+      weapon.bulletStyle === 8 ||
+      weapon.bulletStyle === 12
+        ? 1
+        : weapon.modifierChest;
     projectiles.push({
       id: id + i,
       ownerId: owner.id,
@@ -1552,6 +2660,9 @@ export function spawnProjectile(
       pelletIndex: i,
       x: origin.x,
       y: origin.y,
+      initialX: origin.x,
+      initialY: origin.y,
+      damageDegradeCount: 0,
       // ParticleSystem.CreatePart initializes OldPos to Start.
       previousX: origin.x,
       previousY: origin.y,
@@ -1560,8 +2671,15 @@ export function spawnProjectile(
       ttl: style.ttl,
       gravityScale: style.gravityScale,
       radius: style.radius,
-      damage: baseDamage * style.damageScale,
+      // CheckSpriteCollision multiplies the *current* bullet velocity by
+      // TGun.HitMultiply. Each SPAS pellet retains the full multiplier.
+      damage: speedTick * weapon.damage * directImpactModifier,
+      hitMultiply: weapon.damage,
+      modifierHead: weapon.modifierHead,
+      modifierChest: weapon.modifierChest,
+      modifierLegs: weapon.modifierLegs,
       explosionRadius: style.explosionRadius,
+      ...(style.explosionKind ? { explosionKind: style.explosionKind } : {}),
       weaponIndex: weapon.index,
       weaponName: weapon.name,
       bulletStyle: weapon.bulletStyle,
@@ -1580,6 +2698,164 @@ export function spawnProjectile(
 }
 
 /**
+ * Creates the tertiary frag-grenade bullet released by ThrowGrenade. Ammo and
+ * the one-throw-per-keypress latch remain authoritative room state.
+ */
+export function spawnFragGrenade(
+  id: number,
+  owner: SimPlayer,
+  weapon: WeaponDefinition,
+  map: PmsMap,
+): SimProjectile | undefined {
+  if (
+    owner.health <= 0 ||
+    weapon.name !== "Grenade" ||
+    weapon.bulletStyle !== 2 ||
+    owner.grenadeThrowTick !== owner.simulationTick ||
+    owner.grenadeThrowFrame === undefined
+  ) {
+    return undefined;
+  }
+
+  const hand = soldatVector(
+    owner.firePoint15X ?? owner.retainedPoint15X ?? owner.x,
+    owner.firePoint15Y ?? owner.retainedPoint15Y ?? owner.y - 12,
+  );
+  const release = nativeFragGrenadeThrow({
+    releaseFrame: owner.grenadeThrowFrame,
+    handPosition: hand,
+    cursorPosition: soldatVector(owner.input.aimX, owner.input.aimY),
+    playerVelocityPerTick: soldatVector(
+      webVelocityToSoldat(owner.fireVelocityX ?? owner.vx),
+      webVelocityToSoldat(owner.fireVelocityY ?? owner.vy),
+    ),
+  });
+  if (!release || soldatGrenadeReleaseBlocked(owner, map, release.origin)) {
+    return undefined;
+  }
+
+  const style = projectileStyle(weapon);
+  const speedTick = Math.hypot(
+    release.velocityPerTick.x,
+    release.velocityPerTick.y,
+  );
+  return {
+    id,
+    ownerId: owner.id,
+    // Tertiary grenades have no client firearm prediction identity.
+    fireId: 0,
+    pelletIndex: 0,
+    x: release.origin.x,
+    y: release.origin.y,
+    previousX: release.origin.x,
+    previousY: release.origin.y,
+    initialX: release.origin.x,
+    initialY: release.origin.y,
+    vx: soldatVelocityToWeb(release.velocityPerTick.x),
+    vy: soldatVelocityToWeb(release.velocityPerTick.y),
+    ttl: style.ttl,
+    gravityScale: style.gravityScale,
+    radius: style.radius,
+    damage: speedTick * weapon.damage,
+    hitMultiply: weapon.damage,
+    modifierHead: weapon.modifierHead,
+    modifierChest: weapon.modifierChest,
+    modifierLegs: weapon.modifierLegs,
+    explosionRadius: style.explosionRadius,
+    ...(style.explosionKind ? { explosionKind: style.explosionKind } : {}),
+    weaponIndex: weapon.index,
+    weaponName: weapon.name,
+    bulletStyle: weapon.bulletStyle,
+    color: style.color,
+  };
+}
+
+function soldatGrenadeReleaseBlocked(
+  owner: SimPlayer,
+  map: PmsMap,
+  origin: Vec2,
+): boolean {
+  if (soldatFireOriginCollides(map, origin)) return true;
+  const body = soldatVector(owner.x, owner.y - 12);
+  if (Math.hypot(origin.x - body.x, origin.y - body.y) > 50) return true;
+  for (const polygon of map.polygons) {
+    if (
+      !collidesWithProjectile(polygon.type) ||
+      !soldatBulletTeamCollides(polygon.type, owner.team ?? 0)
+    ) continue;
+    const fraction = segmentTriangleIntersectionFraction(body, origin, polygon);
+    if (fraction !== undefined && fraction > 0 && fraction < 1) return true;
+  }
+  return false;
+}
+
+/**
+ * Control.pas:749-766 and Bullets.pas' MELEE_TIMEOUT path. This intentionally
+ * bypasses ammo, reload, FireInterval, spread, and inherited player velocity.
+ */
+export function spawnMeleeProjectile(
+  id: number,
+  owner: SimPlayer,
+  weapon: WeaponDefinition,
+  fireId = 0,
+): SimProjectile[] {
+  if (
+    owner.health <= 0 ||
+    !usesPunchAttack(weapon) ||
+    owner.meleeStrikeTick !== owner.simulationTick ||
+    owner.meleeStrikeX === undefined ||
+    owner.meleeStrikeY === undefined ||
+    owner.meleeStrikeDirection === undefined
+  ) {
+    return [];
+  }
+
+  const point15 = soldatVector(
+    owner.retainedPoint15X ?? owner.firePoint15X ?? owner.x,
+    owner.retainedPoint15Y ?? owner.firePoint15Y ?? owner.y,
+  );
+  const point16 = soldatVector(
+    owner.retainedPoint16X ?? owner.firePoint16X ?? owner.x,
+    owner.retainedPoint16Y ?? owner.firePoint16Y ?? owner.y,
+  );
+  const handsAim = soldatNormalize({
+    x: point15.x - point16.x,
+    y: point15.y - point16.y,
+  });
+  const velocityTickX = soldatSingle(owner.meleeStrikeDirection * 0.1);
+  const velocityTickY = 0;
+  const origin = soldatVector(owner.meleeStrikeX, owner.meleeStrikeY);
+
+  return [{
+    id,
+    ownerId: owner.id,
+    fireId,
+    pelletIndex: 0,
+    x: origin.x,
+    y: origin.y,
+    previousX: origin.x,
+    previousY: origin.y,
+    vx: soldatVelocityToWeb(velocityTickX),
+    vy: soldatVelocityToWeb(velocityTickY),
+    timeoutTicks: 1,
+    ttl: SOLDAT_TICK_SECONDS,
+    gravityScale: 0,
+    // Sprites.pas PART_RADIUS used by the seven native body-circle sweeps.
+    radius: 7,
+    damage: soldatSingle(
+      Math.hypot(velocityTickX, velocityTickY) * weapon.damage * weapon.modifierChest,
+    ),
+    explosionRadius: 0,
+    weaponIndex: weapon.index,
+    weaponName: weapon.name,
+    bulletStyle: weapon.bulletStyle,
+    color: "#f8f8f8",
+    meleeSweepStartX: soldatSingle(point15.x + handsAim.x * 4),
+    meleeSweepStartY: soldatSingle(point15.y + handsAim.y * 4),
+  }];
+}
+
+/**
  * Control.pas:714-735 charged thrown knife. ThrowWeapon runs at speed 2;
  * frames 1..16 therefore take 30 ticks, while D clamps frames to 8..16.
  */
@@ -1589,6 +2865,7 @@ export function spawnThrownKnife(
   knife: WeaponDefinition,
   throwId: number,
   chargeTicks: number,
+  releaseState?: ThrownKnifeLaunchState,
 ): SimProjectile {
   const point15 = soldatVector(
     owner.firePoint15X ?? owner.retainedPoint15X ?? owner.x,
@@ -1608,30 +2885,39 @@ export function spawnThrownKnife(
   const inherited = thrownKnifeInheritedVelocityTick(owner, knife);
   const inheritedVX = inherited.x;
   const inheritedVY = inherited.y;
-  const vx = soldatVelocityToWeb(soldatSingle(direction.x * speedTick + inheritedVX));
-  const vy = soldatVelocityToWeb(soldatSingle(direction.y * speedTick + inheritedVY));
-  const initialImpactSpeedTick = Math.hypot(
+  const velocityTickX = releaseState
+    ? soldatSingle(releaseState.velocityX)
+    : soldatSingle(direction.x * speedTick + inheritedVX);
+  const velocityTickY = releaseState
+    ? soldatSingle(releaseState.velocityY)
+    : soldatSingle(direction.y * speedTick + inheritedVY);
+  const launchX = releaseState ? soldatSingle(releaseState.x) : point16.x;
+  const launchY = releaseState ? soldatSingle(releaseState.y) : point16.y;
+  const vx = soldatVelocityToWeb(velocityTickX);
+  const vy = soldatVelocityToWeb(velocityTickY);
+  const initialImpactSpeedTick = soldatVectorLength(soldatVector(
     webVelocityToSoldat(vx),
     webVelocityToSoldat(vy),
-  );
+  ));
   return {
     id,
     ownerId: owner.id,
     fireId: (THROWN_KNIFE_IDENTITY_BIT | throwId) >>> 0,
     pelletIndex: 0,
-    x: point16.x,
-    y: point16.y,
-    previousX: point16.x,
-    previousY: point16.y,
+    x: launchX,
+    y: launchY,
+    previousX: launchX,
+    previousY: launchY,
     vx,
     vy,
+    timeoutTicks: SOLDAT_BULLET_TIMEOUT_TICKS,
     ttl: 7,
     gravityScale: SOLDAT_BULLET_GRAVITY_ACCELERATION / SIM_GRAVITY,
     radius: 4,
-    damage: initialImpactSpeedTick * knife.damage * 0.01,
-    damagePerSpeedTick: knife.damage * 0.01,
-    knifeLaunchX: point16.x,
-    knifeLaunchY: point16.y,
+    damage: soldatSingle(initialImpactSpeedTick * knife.damage * 0.01),
+    damagePerSpeedTick: soldatSingle(knife.damage * 0.01),
+    knifeLaunchX: launchX,
+    knifeLaunchY: launchY,
     knifeDamageDegradeCount: 0,
     explosionRadius: 0,
     weaponIndex: knife.index,
@@ -1647,36 +2933,31 @@ function thrownKnifeInheritedVelocityTick(
 ): Vec2 {
   const sourceVelocityX = owner.fireVelocityX ?? owner.vx;
   const sourceVelocityY = owner.fireVelocityY ?? owner.vy;
-  // Control.pas uses the hidden THROWNKNIFE's InheritedVelocity, copied from
-  // Combat Knife. Preserve explicit nonzero mod values. Stock config is zero,
-  // where this port intentionally applies the restrained feel tune above.
-  const stockTune = knife.inheritedVelocity === 0;
-  const factor = stockTune
-    ? STOCK_THROWN_KNIFE_INHERITED_VELOCITY
-    : knife.inheritedVelocity;
-  let x = soldatSingle(webVelocityToSoldat(sourceVelocityX) * factor);
-  let y = soldatSingle(webVelocityToSoldat(sourceVelocityY) * factor);
-  if (stockTune) {
-    const speed = Math.hypot(x, y);
-    if (speed > STOCK_THROWN_KNIFE_MAX_INHERITED_SPEED_TICK) {
-      const scale = STOCK_THROWN_KNIFE_MAX_INHERITED_SPEED_TICK / speed;
-      x = soldatSingle(x * scale);
-      y = soldatSingle(y * scale);
-    }
-  }
-  return { x, y };
+  // Intentional physical improvement over stock Soldat: the knife inherits at
+  // least the thrower's full world velocity. Preserve mods that explicitly
+  // request an even larger inherited component, while stock/rest throws keep
+  // exactly the same hand-relative launch curve.
+  const inheritedFactor = Math.max(1, knife.inheritedVelocity);
+  return {
+    x: soldatSingle(
+      webVelocityToSoldat(sourceVelocityX) * inheritedFactor,
+    ),
+    y: soldatSingle(
+      webVelocityToSoldat(sourceVelocityY) * inheritedFactor,
+    ),
+  };
 }
 
-/**
- * Things.pas CreateThing weapon branch. Native guns are two-point Verlet
- * skeletons: both points inherit player velocity, then cursor-direction
- * offsets of 0.01 and 3 tick-pixels are applied. The web pickup stores their
- * center, so its translational velocity is the mean of those point deltas.
- */
-export function thrownWeaponPickupVelocity(owner: SimPlayer): Vec2 {
+type WeaponThingPointDeltas = {
+  point1: Vec2;
+  point2: Vec2;
+};
+
+/** Things.pas CreateThing's two independent RifleSkeleton point impulses. */
+function weaponThingPointDeltas(owner: SimPlayer): WeaponThingPointDeltas {
   const point15 = soldatVector(
-    owner.firePoint15X ?? owner.retainedPoint15X ?? owner.x,
-    owner.firePoint15Y ?? owner.retainedPoint15Y ?? owner.y - 12,
+    owner.retainedPoint15X ?? owner.firePoint15X ?? owner.x,
+    owner.retainedPoint15Y ?? owner.firePoint15Y ?? owner.y - 12,
   );
   const direction = soldatNormalize({
     x: owner.input.aimX - point15.x,
@@ -1691,13 +2972,101 @@ export function thrownWeaponPickupVelocity(owner: SimPlayer): Vec2 {
   const secondVX = soldatSingle(playerVX + soldatSingle(direction.x * secondOffset));
   const secondVY = soldatSingle(playerVY + soldatSingle(direction.y * secondOffset));
   return {
-    x: soldatVelocityToWeb(soldatSingle((firstVX + secondVX) / 2)),
-    y: soldatVelocityToWeb(soldatSingle((firstVY + secondVY) / 2)),
+    point1: soldatVector(firstVX, firstVY),
+    point2: soldatVector(secondVX, secondVY),
   };
 }
 
-/** Lightweight authoritative equivalent of the native RifleSkeleton weapon thing. */
+/**
+ * Things.pas CreateThing weapon branch. This remains useful to callers that
+ * represent ordinary weapon things by their center; the Combat Knife keeps
+ * both native points via initializeCombatKnifePickup below.
+ */
+export function thrownWeaponPickupVelocity(owner: SimPlayer): Vec2 {
+  const deltas = weaponThingPointDeltas(owner);
+  return {
+    x: soldatVelocityToWeb(soldatSingle((deltas.point1.x + deltas.point2.x) / 2)),
+    y: soldatVelocityToWeb(soldatSingle((deltas.point1.y + deltas.point2.y) / 2)),
+  };
+}
+
+const SOLDAT_KNIFE_THING_HALF_LENGTH = soldatSingle(2 * 1.8);
+const SOLDAT_KNIFE_THING_REST_LENGTH = soldatSingle(4 * 1.8);
+const SOLDAT_KNIFE_THING_DAMPING = soldatSingle(0.994);
+const SOLDAT_KNIFE_THING_GRAVITY = soldatSingle(1.15 * SOLDAT_GRAVITY_TICK);
+const SOLDAT_THING_MIN_MOVE_DELTA = soldatSingle(0.63);
+const SOLDAT_GUN_THING_RADIUS = 10;
+const SOLDAT_WEAPON_THING_RADIUS = 15;
+
+/**
+ * CreateThing(OBJECT_COMBAT_KNIFE): clone/swap RifleSkeleton18, apply the two
+ * Random(100)/100 offsets, then MoveSkeleton(..., False) copies the resulting
+ * Pos into OldPos. The random offsets seed the initial angle only; they must
+ * not become opposite endpoint velocities.
+ * OBJECT_COMBAT_KNIFE is style 24 and intentionally falls outside the generic
+ * weapon-throw velocity range (styles 4..15) in Things.pas.
+ */
+export function initializeCombatKnifePickup(
+  pickup: SimWeaponPickup,
+  owner?: SimPlayer,
+  random: () => number = Math.random,
+): void {
+  const spawnX = soldatSingle(pickup.x);
+  const spawnY = soldatSingle(pickup.y);
+  const old1 = soldatVector(spawnX, spawnY - SOLDAT_KNIFE_THING_HALF_LENGTH);
+  const old2 = soldatVector(spawnX, spawnY + SOLDAT_KNIFE_THING_HALF_LENGTH);
+  const random1 = soldatSingle(Math.floor(random() * 100) / 100);
+  const random2 = soldatSingle(Math.floor(random() * 100) / 100);
+
+  pickup.x = soldatSingle(old1.x + random1);
+  pickup.y = old1.y;
+  pickup.point2X = soldatSingle(old2.x - random2);
+  pickup.point2Y = old2.y;
+  pickup.oldX = pickup.x;
+  pickup.oldY = pickup.y;
+  pickup.point2OldX = pickup.point2X;
+  pickup.point2OldY = pickup.point2Y;
+  pickup.staticType = false;
+  pickup.ownerTeam = owner?.team;
+  pickup.flipped = owner ? (owner.direction ?? 1) !== 1 : false;
+  pickup.vx = 0;
+  pickup.vy = 0;
+}
+
+/** Native CheckSpriteCollision checks midpoint, point 1, then point 2. */
+export function weaponPickupTouchesPlayer(
+  pickup: SimWeaponPickup,
+  player: Pick<SimPlayer, "x" | "y">,
+): boolean {
+  return weaponPickupPlayerDistance(pickup, player) !== undefined;
+}
+
+/** Things.pas CheckSpriteCollision midpoint/endpoint fallback distance. */
+export function weaponPickupPlayerDistance(
+  pickup: SimWeaponPickup,
+  player: Pick<SimPlayer, "x" | "y">,
+): number | undefined {
+  if (!isNativeCombatKnifePickup(pickup)) {
+    const distance = Math.hypot(player.x - pickup.x, player.y - pickup.y);
+    return distance < SOLDAT_GUN_THING_RADIUS ? distance : undefined;
+  }
+  const midpointX = soldatSingle((pickup.x + pickup.point2X) / 2);
+  const midpointY = soldatSingle((pickup.y + pickup.point2Y) / 2);
+  let distance = Math.hypot(player.x - midpointX, player.y - midpointY);
+  if (distance >= SOLDAT_WEAPON_THING_RADIUS) {
+    distance = Math.hypot(player.x - pickup.x, player.y - pickup.y);
+    if (distance >= SOLDAT_WEAPON_THING_RADIUS) {
+      distance = Math.hypot(player.x - pickup.point2X, player.y - pickup.point2Y);
+    }
+  }
+  return distance < SOLDAT_WEAPON_THING_RADIUS ? distance : undefined;
+}
+
+/** Authoritative native RifleSkeleton18 step for a dropped Combat Knife. */
 export function stepWeaponPickup(pickup: SimWeaponPickup, map: PmsMap): boolean {
+  if (isNativeCombatKnifePickup(pickup)) {
+    return stepCombatKnifePickup(pickup, map);
+  }
   pickup.ageTicks += 1;
   pickup.ttlTicks -= 1;
   if (pickup.ttlTicks <= 0) return false;
@@ -1721,6 +3090,227 @@ export function stepWeaponPickup(pickup: SimWeaponPickup, map: PmsMap): boolean 
     }
   }
   return true;
+}
+
+function isNativeCombatKnifePickup(
+  pickup: SimWeaponPickup,
+): pickup is SimWeaponPickup & Required<Pick<
+  SimWeaponPickup,
+  "oldX" | "oldY" | "point2X" | "point2Y" | "point2OldX" | "point2OldY"
+>> {
+  return pickup.weaponName === "Combat Knife" &&
+    pickup.oldX !== undefined && pickup.oldY !== undefined &&
+    pickup.point2X !== undefined && pickup.point2Y !== undefined &&
+    pickup.point2OldX !== undefined && pickup.point2OldY !== undefined;
+}
+
+function stepCombatKnifePickup(
+  pickup: SimWeaponPickup & Required<Pick<
+    SimWeaponPickup,
+    "oldX" | "oldY" | "point2X" | "point2Y" | "point2OldX" | "point2OldY"
+  >>,
+  map: PmsMap,
+): boolean {
+  const wasStatic = pickup.staticType === true;
+  if (!wasStatic) {
+    const point1Collided = collideCombatKnifeThingPoint(pickup, map, 1);
+    const point2Collided = collideCombatKnifeThingPoint(pickup, map, 2);
+
+    const point1 = verletKnifeThingPoint(
+      soldatVector(pickup.x, pickup.y),
+      soldatVector(pickup.oldX, pickup.oldY),
+    );
+    pickup.x = point1.position.x;
+    pickup.y = point1.position.y;
+    pickup.oldX = point1.oldPosition.x;
+    pickup.oldY = point1.oldPosition.y;
+
+    const point2 = verletKnifeThingPoint(
+      soldatVector(pickup.point2X, pickup.point2Y),
+      soldatVector(pickup.point2OldX, pickup.point2OldY),
+    );
+    pickup.point2X = point2.position.x;
+    pickup.point2Y = point2.position.y;
+    pickup.point2OldX = point2.oldPosition.x;
+    pickup.point2OldY = point2.oldPosition.y;
+
+    satisfyCombatKnifeThingConstraint(pickup);
+    const point1Move = soldatDistance(
+      soldatVector(pickup.x, pickup.y),
+      soldatVector(pickup.oldX, pickup.oldY),
+    );
+    const point2Move = soldatDistance(
+      soldatVector(pickup.point2X, pickup.point2Y),
+      soldatVector(pickup.point2OldX, pickup.point2OldY),
+    );
+    if (
+      point1Collided && point2Collided &&
+      (point1Move + point2Move) / 2 < SOLDAT_THING_MIN_MOVE_DELTA
+    ) {
+      pickup.staticType = true;
+    }
+  }
+
+  updateKnifePickupVelocity(pickup);
+  pickup.ageTicks += 1;
+  pickup.ttlTicks -= 1;
+  if (pickup.ttlTicks <= 0) return false;
+
+  const bound = map.sectorsNum * map.sectorsDivision - 10;
+  if (
+    Math.abs(pickup.x) > bound || Math.abs(pickup.y) > bound ||
+    Math.abs(pickup.point2X) > bound || Math.abs(pickup.point2Y) > bound
+  ) {
+    return false;
+  }
+
+  if (!wasStatic && pickup.staticType) {
+    pickup.oldX = pickup.x;
+    pickup.oldY = pickup.y;
+    pickup.point2OldX = pickup.point2X;
+    pickup.point2OldY = pickup.point2Y;
+    pickup.vx = 0;
+    pickup.vy = 0;
+  }
+  return true;
+}
+
+function collideCombatKnifeThingPoint(
+  pickup: SimWeaponPickup & Required<Pick<
+    SimWeaponPickup,
+    "oldX" | "oldY" | "point2X" | "point2Y" | "point2OldX" | "point2OldY"
+  >>,
+  map: PmsMap,
+  point: 1 | 2,
+): boolean {
+  const current = point === 1
+    ? soldatVector(pickup.x, pickup.y)
+    : soldatVector(pickup.point2X, pickup.point2Y);
+  const old = point === 1
+    ? soldatVector(pickup.oldX, pickup.oldY)
+    : soldatVector(pickup.point2OldX, pickup.point2OldY);
+  const testPosition = soldatVector(current.x, current.y - 0.5);
+  let collided = false;
+  for (const polygon of soldatSectorPolygons(map, testPosition, true)) {
+    if (!soldatWeaponThingCollides(polygon.type, pickup.ownerTeam)) continue;
+    const data = soldatPolygonData(polygon);
+    if (!soldatPointInPolygonEdges(testPosition, polygon, data)) continue;
+    const perpendicular = soldatClosestPerpendicularWithData(polygon, data, testPosition);
+    // PolyMap.pas normalizes cached Perp vectors during map load, then
+    // TThing.CheckMapCollision normalizes the selected Perp again. Preserve
+    // both binary32 assignment stages; a single normalization changes the
+    // settling/tumble bits on non-axis-aligned edges.
+    const collisionNormal = soldatNormalize(perpendicular.normal);
+    const correction = soldatVector(
+      collisionNormal.x * perpendicular.distance,
+      collisionNormal.y * perpendicular.distance,
+    );
+    const corrected = soldatVector(old.x - correction.x, old.y - correction.y);
+    if (point === 1) {
+      pickup.x = corrected.x;
+      pickup.y = corrected.y;
+    } else {
+      pickup.point2X = corrected.x;
+      pickup.point2Y = corrected.y;
+    }
+    collided = true;
+  }
+  return collided;
+}
+
+function soldatWeaponThingCollides(polygonType: number, team: TeamId | undefined): boolean {
+  if (
+    polygonType === POLY_TYPE_ONLY_BULLETS ||
+    polygonType === POLY_TYPE_ONLY_PLAYER ||
+    polygonType === POLY_TYPE_DOESNT ||
+    polygonType === POLY_TYPE_ONLY_FLAGGERS ||
+    polygonType === POLY_TYPE_NOT_FLAGGERS ||
+    polygonType === 23 ||
+    polygonType === POLY_TYPE_BACKGROUND ||
+    polygonType === POLY_TYPE_BACKGROUND_TRANSITION
+  ) {
+    return false;
+  }
+  const nativeTeam = team ?? 0;
+  for (const [bulletType, playerType, matchingTeam] of [
+    [10, 11, 1], [12, 13, 2], [14, 15, 3], [16, 17, 4],
+  ] as const) {
+    if (polygonType === bulletType && nativeTeam === matchingTeam) return false;
+    if ((polygonType === bulletType || polygonType === playerType) && nativeTeam !== matchingTeam) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function verletKnifeThingPoint(position: Vec2, oldPosition: Vec2): {
+  position: Vec2;
+  oldPosition: Vec2;
+} {
+  const scaledPosition = soldatVector(
+    position.x * soldatSingle(1 + SOLDAT_KNIFE_THING_DAMPING),
+    position.y * soldatSingle(1 + SOLDAT_KNIFE_THING_DAMPING),
+  );
+  const scaledOld = soldatVector(
+    oldPosition.x * SOLDAT_KNIFE_THING_DAMPING,
+    oldPosition.y * SOLDAT_KNIFE_THING_DAMPING,
+  );
+  // Parts.pas stores Vec2Subtract(S1, S2) in D before it accumulates Gravity
+  // into Forces and adds that force step. Preserve both binary32 boundaries;
+  // combining the subtraction and addition in one JS expression drifts.
+  const displacement = soldatSubtract(scaledPosition, scaledOld);
+  const accumulatedForce = soldatVector(
+    0,
+    soldatSingle(0 + SOLDAT_KNIFE_THING_GRAVITY),
+  );
+  return {
+    position: soldatAdd(displacement, accumulatedForce),
+    oldPosition: soldatVector(position.x, position.y),
+  };
+}
+
+function satisfyCombatKnifeThingConstraint(
+  pickup: SimWeaponPickup & Required<Pick<
+    SimWeaponPickup,
+    "point2X" | "point2Y"
+  >>,
+): void {
+  const delta = soldatSubtract(
+    soldatVector(pickup.point2X, pickup.point2Y),
+    soldatVector(pickup.x, pickup.y),
+  );
+  // Vec2Dot returns Single before Parts.pas passes it to Sqrt.
+  const deltaDot = soldatSingle(delta.x * delta.x + delta.y * delta.y);
+  const length = soldatSingle(Math.sqrt(deltaDot));
+  if (length === 0) return;
+  const difference = soldatSingle((length - SOLDAT_KNIFE_THING_REST_LENGTH) / length);
+  const correction = scaleVector(delta, soldatSingle(0.5 * difference));
+  const correctedPoint1 = soldatAdd(
+    soldatVector(pickup.x, pickup.y),
+    correction,
+  );
+  const correctedPoint2 = soldatSubtract(
+    soldatVector(pickup.point2X, pickup.point2Y),
+    correction,
+  );
+  pickup.x = correctedPoint1.x;
+  pickup.y = correctedPoint1.y;
+  pickup.point2X = correctedPoint2.x;
+  pickup.point2Y = correctedPoint2.y;
+}
+
+function updateKnifePickupVelocity(
+  pickup: SimWeaponPickup & Required<Pick<
+    SimWeaponPickup,
+    "oldX" | "oldY" | "point2X" | "point2Y" | "point2OldX" | "point2OldY"
+  >>,
+): void {
+  pickup.vx = soldatVelocityToWeb(soldatSingle(
+    ((pickup.x - pickup.oldX) + (pickup.point2X - pickup.point2OldX)) / 2,
+  ));
+  pickup.vy = soldatVelocityToWeb(soldatSingle(
+    ((pickup.y - pickup.oldY) + (pickup.point2Y - pickup.point2OldY)) / 2,
+  ));
 }
 
 function weaponThingPhysics(name: string): { damping: number; gravityFactor: number } {
@@ -1779,14 +3369,31 @@ export function damagePlayersFromProjectile(
     // Native THROWNKNIFE still collides with a teammate when HealthHit will
     // suppress friendly damage; ordinary projectiles retain pass-through.
     if (!damageAllowed && !thrownKnife) continue;
+    const segmentStart =
+      projectile.meleeSweepStartX !== undefined && projectile.meleeSweepStartY !== undefined
+        ? { x: projectile.meleeSweepStartX, y: projectile.meleeSweepStartY }
+        : { x: projectile.previousX, y: projectile.previousY };
+    const segmentEnd = { x: projectile.x, y: projectile.y };
     const distance = distancePointToSegment(
       playerHitCenter(player),
-      { x: projectile.previousX, y: projectile.previousY },
-      { x: projectile.x, y: projectile.y },
+      segmentStart,
+      segmentEnd,
     );
-    const hitRadius = projectile.explosionRadius || projectile.radius;
+    // Explosion radius is not a projectile collision hull. The bullet first
+    // contacts a body/map; ExplosionHit then evaluates the radial blast.
+    const hitRadius = projectile.radius;
     if (distance > player.radius + hitRadius) {
       continue;
+    }
+
+    if (projectile.explosionKind) {
+      // Sprite collision styles FRAGNADE, M79/FLAMEARROW/LAW, and CLUSTER all
+      // call Hit before assigning the LineCircleCollision contact to Pos
+      // (Bullets.pas:1681-1687, 1738-1747, and 1792-1804).
+      setProjectileExplosionPosition(projectile, {
+        x: projectile.previousX,
+        y: projectile.previousY,
+      });
     }
 
     if (!damageAllowed) {
@@ -1799,10 +3406,37 @@ export function damagePlayersFromProjectile(
       };
     }
 
-    const falloff = projectile.explosionRadius
-      ? 1 - Math.min(0.72, distance / Math.max(1, projectile.explosionRadius))
-      : 1;
-    player.health -= projectile.damage * falloff;
+    // Frag and cluster bodies detonate on contact without an invented direct
+    // damage packet. Their radial pass below owns all health damage.
+    if (projectile.bulletStyle === 2 || projectile.bulletStyle === 10) {
+      return {
+        playerId: player.id,
+        damaged: false,
+        killed: false,
+        x: player.x,
+        y: player.y + PLAYER_HIT_CENTER_Y,
+      };
+    }
+
+    const impact = closestPointOnSegment(playerHitCenter(player), segmentStart, segmentEnd);
+    const bodyPart = bodyPartForImpactY(player, impact.y);
+    const ignoresBodyModifier =
+      projectile.bulletStyle === 4 ||
+      projectile.bulletStyle === 8 ||
+      projectile.bulletStyle === 12;
+    const speedTick = Math.hypot(
+      webVelocityToSoldat(projectile.collisionVX ?? projectile.vx),
+      webVelocityToSoldat(projectile.collisionVY ?? projectile.vy),
+    );
+    const collisionHitMultiply =
+      projectile.collisionHitMultiply ?? projectile.hitMultiply;
+    const damage = collisionHitMultiply === undefined
+      ? projectile.damage
+      : speedTick * collisionHitMultiply * (
+        ignoresBodyModifier ? 1 : bodyModifierForProjectile(projectile, bodyPart)
+      );
+    projectile.damage = damage;
+    player.health = soldatSingle(player.health - damage);
     if (player.health <= 0) {
       beginPlayerDeath(player);
       const hit: ProjectileHit = {
@@ -1811,6 +3445,7 @@ export function damagePlayersFromProjectile(
         killed: true,
         x: player.x,
         y: player.y + PLAYER_HIT_CENTER_Y,
+        bodyPart,
       };
       return hit;
     }
@@ -1820,9 +3455,100 @@ export function damagePlayersFromProjectile(
       killed: false,
       x: player.x,
       y: player.y + PLAYER_HIT_CENTER_Y,
+      bodyPart,
     };
   }
   return undefined;
+}
+
+/** Native ExplosionHit evaluates every living sprite, including the owner. */
+export function damagePlayersFromExplosion(
+  projectile: SimProjectile,
+  players: Iterable<SimPlayer>,
+  canDamage: (player: SimPlayer) => boolean = () => true,
+): ExplosionHit[] {
+  const kind = projectile.explosionKind;
+  if (!kind) return [];
+  const explosion = projectileExplosionPosition(projectile);
+  const hits: ExplosionHit[] = [];
+
+  for (const player of players) {
+    if (player.health <= 0) continue;
+    const nearest = nearestExplosionBodyPoint(player, explosion, projectile);
+    const result = evaluateNativeExplosion(
+      kind,
+      explosion,
+      nearest.point,
+      nearest.modifier,
+    );
+    if (!result.withinRadius) continue;
+
+    player.forceX = soldatSingle((player.forceX ?? 0) + result.push.x);
+    player.forceY = soldatSingle((player.forceY ?? 0) + result.push.y);
+    const damageAllowed = player.id === projectile.ownerId || canDamage(player);
+    let killed = false;
+    if (damageAllowed && result.damage > 0) {
+      player.health = soldatSingle(player.health - result.damage);
+      if (player.health <= 0) {
+        beginPlayerDeath(player);
+        killed = true;
+      }
+    }
+    hits.push({
+      playerId: player.id,
+      damaged: damageAllowed && result.damage > 0,
+      killed,
+      x: nearest.point.x,
+      y: nearest.point.y,
+      bodyPart: nearest.bodyPart,
+      distance: result.distance,
+      damage: damageAllowed ? result.damage : 0,
+      pushX: result.push.x,
+      pushY: result.push.y,
+    });
+  }
+  return hits;
+}
+
+function bodyPartForImpactY(player: SimPlayer, impactY: number): number {
+  const relativeY = impactY - player.y;
+  if (relativeY <= -19) return 12;
+  if (relativeY <= -8) return 6;
+  return 3;
+}
+
+function bodyModifierForProjectile(projectile: SimProjectile, bodyPart: number): number {
+  if (bodyPart <= 4) return projectile.modifierLegs ?? 1;
+  if (bodyPart <= 11) return projectile.modifierChest ?? 1;
+  return projectile.modifierHead ?? 1;
+}
+
+function nearestExplosionBodyPoint(
+  player: SimPlayer,
+  explosion: Vec2,
+  projectile: SimProjectile,
+): { point: Vec2; bodyPart: number; modifier: number } {
+  const candidates = [
+    { point: { x: player.x, y: player.y - 24 }, bodyPart: 12 },
+    { point: { x: player.x, y: player.y - 14 }, bodyPart: 6 },
+    { point: { x: player.x, y: player.y - 4 }, bodyPart: 3 },
+  ];
+  let nearest = candidates[0];
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (const candidate of candidates) {
+    const distance = Math.hypot(
+      candidate.point.x - explosion.x,
+      candidate.point.y - explosion.y,
+    );
+    if (distance < nearestDistance) {
+      nearest = candidate;
+      nearestDistance = distance;
+    }
+  }
+  return {
+    ...nearest,
+    modifier: bodyModifierForProjectile(projectile, nearest.bodyPart),
+  };
 }
 
 function beginPlayerDeath(player: SimPlayer): void {
@@ -1844,18 +3570,30 @@ function ensureAmmo(player: SimPlayer, weapon: WeaponDefinition): number {
 
 function finishReload(player: SimPlayer): void {
   if (player.reloadWeaponIndex !== undefined && player.reloadAmmo > 0) {
-    player.ammoByWeapon[player.reloadWeaponIndex] = player.reloadAmmo;
+    if (player.reloadShellByShell) {
+      const nextAmmo = Math.min(
+        player.reloadAmmo,
+        (player.ammoByWeapon[player.reloadWeaponIndex] ?? 0) + 1,
+      );
+      player.ammoByWeapon[player.reloadWeaponIndex] = nextAmmo;
+      if (nextAmmo < player.reloadAmmo) {
+        player.reloadDuration = SOLDAT_SPAS_SHELL_RELOAD_TICKS / 60;
+        player.reloadTimer = player.reloadDuration;
+        return;
+      }
+    } else {
+      player.ammoByWeapon[player.reloadWeaponIndex] = player.reloadAmmo;
+    }
   }
+  clearReloadState(player);
+}
+
+function clearReloadState(player: SimPlayer): void {
+  player.reloadTimer = 0;
   player.reloadDuration = 0;
   player.reloadWeaponIndex = undefined;
   player.reloadAmmo = 0;
-}
-
-function damageToHealth(weapon: WeaponDefinition): number {
-  if (weapon.damage >= 100) {
-    return weapon.damage / 34;
-  }
-  return weapon.damage * weapon.speed * 1.45;
+  player.reloadShellByShell = false;
 }
 
 function movementSpread(player: SimPlayer, weapon: WeaponDefinition): number {
@@ -1868,46 +3606,63 @@ function projectileStyle(weapon: WeaponDefinition): {
   gravityScale: number;
   radius: number;
   explosionRadius: number;
-  damageScale: number;
+  explosionKind?: NativeExplosionKind;
   color: string;
 } {
   switch (weapon.bulletStyle) {
     case 2:
       return {
-        ttl: 2.4,
+        ttl: 3,
         gravityScale: 1,
         radius: 5,
-        explosionRadius: 58,
-        damageScale: 1.25,
+        explosionRadius: 85,
+        explosionKind: "frag",
         color: "#34302b",
       };
     case 3:
       return {
-        ttl: 0.65,
-        gravityScale: 0.12,
+        ttl: 7,
+        gravityScale: 1,
         radius: 2,
         explosionRadius: 0,
-        damageScale: 0.72,
         color: "#f4da93",
       };
     case 4:
+      return {
+        ttl: 7,
+        gravityScale: 1,
+        radius: 6,
+        explosionRadius: 64,
+        explosionKind: "m79",
+        color: "#ffb14a",
+      };
     case 12:
       return {
-        ttl: weapon.bulletStyle === 12 ? 1.2 : 2.2,
-        gravityScale: weapon.bulletStyle === 12 ? 0.08 : 1,
+        ttl: 7,
+        gravityScale: 1,
         radius: 6,
-        explosionRadius: 78,
-        damageScale: 1.45,
+        explosionRadius: 64,
+        explosionKind: "law",
         color: "#ffb14a",
+      };
+    case 10:
+      return {
+        ttl: 3,
+        gravityScale: 1,
+        radius: 4,
+        explosionRadius: 35,
+        explosionKind: "cluster",
+        color: "#34302b",
       };
     case 5:
     case 8:
       return {
-        ttl: 0.5,
-        gravityScale: -0.08,
-        radius: 5,
-        explosionRadius: 0,
-        damageScale: 0.45,
+        ttl: weapon.bulletStyle === 8 ? 7 : 0.5,
+        // FLAME applies -0.15 Y force against BulletParts gravity 0.135.
+        gravityScale: weapon.bulletStyle === 8 ? 1 : -1 / 9,
+        radius: weapon.bulletStyle === 8 ? 3 : 5,
+        explosionRadius: weapon.bulletStyle === 8 ? 64 : 0,
+        ...(weapon.bulletStyle === 8 ? { explosionKind: "m79" as const } : {}),
         color: "#ff6b24",
       };
     case 6:
@@ -1918,25 +3673,22 @@ function projectileStyle(weapon: WeaponDefinition): {
         gravityScale: 0,
         radius: 18,
         explosionRadius: 0,
-        damageScale: 1.1,
         color: "#f8f8f8",
       };
     case 7:
       return {
-        ttl: 1.2,
-        gravityScale: 0.2,
+        ttl: 7,
+        gravityScale: 1,
         radius: 3,
         explosionRadius: 0,
-        damageScale: 1,
         color: "#dfc184",
       };
     default:
       return {
-        ttl: 1.15,
-        gravityScale: 0.02,
+        ttl: 7,
+        gravityScale: 1,
         radius: 2,
         explosionRadius: 0,
-        damageScale: 1,
         color: "#f8e29b",
       };
   }
@@ -2310,13 +4062,25 @@ function soldatCheckMapVerticesCollision(
   return undefined;
 }
 
-/** Sprites.pas HandleSpecialPolyTypes for the two instant-death surfaces. */
+/** Sprites.pas HandleSpecialPolyTypes for deadly and regenerating surfaces. */
 function applySoldatSpecialPolygonEffect(player: SimPlayer, polygonType: number): void {
   if (
     player.health > 0 &&
     (polygonType === POLY_TYPE_DEADLY || polygonType === POLY_TYPE_BLOODY_DEADLY)
   ) {
     beginPlayerDeath(player);
+    return;
+  }
+  const tick = player.simulationTick ?? 0;
+  if (
+    player.health > 0 &&
+    player.health < SOLDAT_DEFAULT_HEALTH &&
+    polygonType === POLY_TYPE_REGENERATES &&
+    tick % 12 === 0 &&
+    player.lastRegenerationTick !== tick
+  ) {
+    player.health = Math.min(SOLDAT_DEFAULT_HEALTH, player.health + 2);
+    player.lastRegenerationTick = tick;
   }
 }
 

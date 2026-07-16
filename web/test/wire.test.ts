@@ -32,6 +32,8 @@ describe("WebTransport wire protocol", () => {
           prone: false,
           jet: false,
           fire: false,
+          grenade: false,
+          reload: false,
           weaponIndex: 2,
           aimX: 100,
           aimY: 50,
@@ -40,6 +42,9 @@ describe("WebTransport wire protocol", () => {
     ).toBe("unreliable");
     expect(deliveryForClientMessage({ type: "respawn" })).toBe("reliable");
     expect(deliveryForClientMessage({ type: "team", team: 1 })).toBe("reliable");
+    expect(
+      deliveryForClientMessage({ type: "loadout", primaryWeaponIndex: 6 }),
+    ).toBe("reliable");
     expect(
       deliveryForClientMessage({ type: "hello", protocol: 1, name: "Tester" }),
     ).toBe("reliable");

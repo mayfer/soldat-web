@@ -185,7 +185,8 @@ describe("source firearm origin", () => {
 
     expect(projectile.previousX).toBe(start.x);
     expect(projectile.previousY).toBe(start.y);
-    expect(projectile.x).toBeCloseTo(start.x + projectile.vx / 60, 6);
+    expect(projectile.x).toBeCloseTo(start.x + projectile.collisionVX! / 60, 6);
+    expect(projectile.vx).toBeCloseTo(projectile.collisionVX! * 0.99, 4);
   });
 
   test("uses the same networked spread seed on prediction and authority", () => {

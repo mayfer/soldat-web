@@ -49,6 +49,8 @@ export type RoomConfig = {
   maxPlayers: number;
   /** Desired bot population. Bots yield their slots to joining humans. */
   botCount: number;
+  /** Spawn the map-authored medikit and grenade-kit crates. Defaults to native on. */
+  kitsEnabled?: boolean;
 };
 
 export type RoomSummary = {
@@ -117,6 +119,7 @@ export const DEFAULT_ROOM_CONFIG: RoomConfig = {
   timeLimitMinutes: 10,
   maxPlayers: 16,
   botCount: 0,
+  kitsEnabled: true,
 };
 
 export function isGameMode(value: unknown): value is GameMode {
@@ -183,6 +186,7 @@ export function sanitizeRoomConfig(value: unknown, availableMaps: readonly strin
     timeLimitMinutes: boundedInteger(input.timeLimitMinutes, 1, 60, 10),
     maxPlayers,
     botCount: boundedInteger(input.botCount, 0, maxPlayers, 0),
+    kitsEnabled: input.kitsEnabled !== false,
   };
 }
 

@@ -5,10 +5,12 @@ import {
   type SoldatAnimationName,
 } from "./sim";
 import type { WeaponListResponse } from "./weapons";
-import type { RoundState, RoomConfig, RoomSummary, TeamId } from "./gameModes";
+import type { FlagKind, RoundState, RoomConfig, RoomSummary, TeamId } from "./gameModes";
 
-// v9 adds the source-native Punch/bije body animation to snapshots.
-export const PROTOCOL_VERSION = 9;
+// v15 adds native E-key frag-grenade input and Throw animation snapshots.
+// Snapshot codec v13 carries that appended animation id while retaining the
+// existing player/projectile/pickup field layout.
+export const PROTOCOL_VERSION = 15;
 
 export type TransportName = "websocket" | "webtransport";
 
@@ -31,12 +33,14 @@ export type ClientRespawnMessage = {
 };
 
 export type ClientTeamMessage = { type: "team"; team: TeamId };
+export type ClientLoadoutMessage = { type: "loadout"; primaryWeaponIndex: number };
 
 export type ClientMessage =
   | ClientHelloMessage
   | ClientInputMessage
   | ClientRespawnMessage
-  | ClientTeamMessage;
+  | ClientTeamMessage
+  | ClientLoadoutMessage;
 
 export type SnapshotPlayer = {
   id: string;
@@ -67,6 +71,8 @@ export type SnapshotPlayer = {
   wasJumping: boolean;
   wasRunningLeft: boolean;
   proneDirection: -1 | 1;
+  /** Native GrenadeCanThrow latch, retained while E remains held. */
+  grenadeCanThrow: boolean;
   weaponIndex: number;
   primaryWeaponIndex: number;
   secondaryWeaponIndex: number;
@@ -82,6 +88,12 @@ export type SnapshotPlayer = {
   bodyAnimation: SoldatAnimationName;
   bodyFrame: number;
   bodyFrameTick: number;
+  /** Native pose frames sampled before DoAnimation advances either track. */
+  poseLegsFrame: number;
+  poseBodyFrame: number;
+  /** Native Roll/RollBack skeleton origin correction for this sampled pose. */
+  poseOffsetX: number;
+  poseOffsetY: number;
   /** Pre-DoAnimation skeleton weapon anchors retained for the next Fire tick. */
   retainedPoint15X: number;
   retainedPoint15Y: number;
@@ -98,6 +110,11 @@ export type SnapshotProjectile = {
   y: number;
   previousX: number;
   previousY: number;
+  /** Native remaining lifetime in 60 Hz ticks; fractional while rendered. */
+  timeoutTicks: number;
+  /** Authoritative velocity in web pixels/second (present for thrown knives). */
+  vx?: number;
+  vy?: number;
   radius: number;
   weaponIndex: number;
   weaponName: string;
@@ -115,18 +132,41 @@ export type SnapshotWeaponPickup = {
   vx: number;
   vy: number;
   ageTicks: number;
+  /** Native Things.pas Skeleton.Pos[2] for two-point dropped weapons. */
+  point2X?: number;
+  point2Y?: number;
+  /** Native Verlet history required to advance both knife endpoints locally. */
+  oldX?: number;
+  oldY?: number;
+  point2OldX?: number;
+  point2OldY?: number;
+  staticType?: boolean;
+  ownerTeam?: TeamId;
+  /** knife2.png when the native owner faced left at Thing creation. */
+  flipped?: boolean;
 };
 
 export type GameEventKind =
   | "fire"
+  | "projectileTerminate"
+  | "jump"
+  | "roll"
   | "reload"
   | "weaponSwitch"
   | "hit"
   | "death"
   | "explosion"
   | "spawn"
+  | "grenadePin"
+  | "grenadeThrow"
+  | "weaponThrow"
   | "weaponDrop"
-  | "weaponPickup";
+  | "weaponPickup"
+  | "objectivePickup"
+  | "objectiveReturn"
+  | "objectiveCapture"
+  | "kitPickup"
+  | "regenerate";
 
 export type ServerGameEvent = {
   id: number;
@@ -135,9 +175,20 @@ export type ServerGameEvent = {
   y: number;
   playerId?: string;
   targetId?: string;
+  playerName?: string;
+  targetName?: string;
+  playerTeam?: TeamId;
+  targetTeam?: TeamId;
+  /** Post-event score, used by Soldat's kill console. */
+  playerScore?: number;
+  objectiveKind?: FlagKind;
+  team?: TeamId;
+  message?: string;
   weaponIndex?: number;
   weaponName?: string;
   bulletStyle?: number;
+  /** Cumulative owner-local identity for reliable projectile retirement. */
+  fireId?: number;
   impactVX?: number;
   impactVY?: number;
   /** Current native Gostek weapon pose for a one-tick Primary_*_Fire overlay. */
@@ -146,7 +197,9 @@ export type ServerGameEvent = {
   weaponPoint16X?: number;
   weaponPoint16Y?: number;
   direction?: -1 | 1;
-  sound: string;
+  sound?: string;
+  /** Native UI stings (for example ctf.wav) ignore world attenuation. */
+  soundGlobal?: boolean;
 };
 
 export type ServerWelcomeMessage = {
@@ -250,6 +303,14 @@ export function parseClientMessage(value: unknown): ClientMessage | undefined {
       return Number.isSafeInteger(value.team) && (value.team as number) >= 0 && (value.team as number) <= 4
         ? { type: "team", team: value.team as TeamId }
         : undefined;
+    case "loadout":
+      return Number.isSafeInteger(value.primaryWeaponIndex) &&
+        (value.primaryWeaponIndex as number) >= 0
+        ? {
+            type: "loadout",
+            primaryWeaponIndex: value.primaryWeaponIndex as number,
+          }
+        : undefined;
     default:
       return undefined;
   }
@@ -268,11 +329,25 @@ function parseInputState(value: unknown): InputState | undefined {
     "prone",
     "jet",
     "fire",
+    "grenade",
+    "reload",
     "throwWeapon",
   ] as const;
   if (booleans.some((field) => typeof value[field] !== "boolean")) {
     return undefined;
   }
+  const throwLaunchFields = [
+    "throwLaunchX",
+    "throwLaunchY",
+    "throwVelocityX",
+    "throwVelocityY",
+  ] as const;
+  const hasThrowLaunch = throwLaunchFields.some(
+    (field) => value[field] !== undefined,
+  );
+  const hasCompleteThrowLaunch = throwLaunchFields.every(
+    (field) => typeof value[field] === "number" && Number.isFinite(value[field]),
+  );
   if (
     !Number.isSafeInteger(value.seq) ||
     (value.seq as number) < 0 ||
@@ -286,7 +361,8 @@ function parseInputState(value: unknown): InputState | undefined {
     (value.throwChargeTicks as number) > 30 ||
     !Number.isSafeInteger(value.weaponIndex) ||
     !Number.isFinite(value.aimX) ||
-    !Number.isFinite(value.aimY)
+    !Number.isFinite(value.aimY) ||
+    (hasThrowLaunch && !hasCompleteThrowLaunch)
   ) {
     return undefined;
   }
@@ -296,6 +372,14 @@ function parseInputState(value: unknown): InputState | undefined {
     fireId: value.fireId as number,
     throwId: value.throwId as number,
     throwChargeTicks: value.throwChargeTicks as number,
+    ...(hasCompleteThrowLaunch
+      ? {
+          throwLaunchX: Math.fround(value.throwLaunchX as number),
+          throwLaunchY: Math.fround(value.throwLaunchY as number),
+          throwVelocityX: Math.fround(value.throwVelocityX as number),
+          throwVelocityY: Math.fround(value.throwVelocityY as number),
+        }
+      : {}),
     throwWeapon: value.throwWeapon as boolean,
     left: value.left as boolean,
     right: value.right as boolean,
@@ -305,6 +389,8 @@ function parseInputState(value: unknown): InputState | undefined {
     prone: value.prone as boolean,
     jet: value.jet as boolean,
     fire: value.fire as boolean,
+    grenade: value.grenade as boolean,
+    reload: value.reload as boolean,
     weaponIndex: value.weaponIndex as number,
     aimX: soldatSmallInt(value.aimX as number),
     aimY: soldatSmallInt(value.aimY as number),

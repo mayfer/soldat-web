@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
-import { parseWeaponsIni } from "../src/shared/weapons";
+import { isLoadoutPrimaryWeapon, parseWeaponsIni } from "../src/shared/weapons";
 
 describe("weapon config parser", () => {
   test("loads official Soldat weapon definitions", async () => {
@@ -10,5 +10,8 @@ describe("weapon config parser", () => {
     expect(weapons[0].name).toBe("Desert Eagles");
     expect(weapons.find((weapon) => weapon.name === "Ak-74")?.ammo).toBe(40);
     expect(weapons.find((weapon) => weapon.name === "Spas-12")?.bulletStyle).toBe(3);
+    expect(isLoadoutPrimaryWeapon(weapons.find((weapon) => weapon.name === "M79"))).toBe(true);
+    expect(isLoadoutPrimaryWeapon(weapons.find((weapon) => weapon.name === "Combat Knife"))).toBe(false);
+    expect(isLoadoutPrimaryWeapon(weapons.find((weapon) => weapon.name === "Rambo Bow"))).toBe(false);
   });
 });

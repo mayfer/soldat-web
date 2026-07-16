@@ -3,12 +3,16 @@ import { parsePmsMap } from "../src/shared/pms";
 import {
   MAX_PENDING_INPUTS,
   PREDICTION_TICK_SECONDS,
+  SOLDAT_SPAS_SHELL_RELOAD_TICKS,
   VISUAL_CORRECTION_HALF_LIFE_SECONDS,
   VISUAL_CORRECTION_SNAP_DISTANCE,
+  canInterruptSpasReloadForShot,
   decayVisualCorrection,
   interpolateCollisionResolvedPlayerPosition,
+  interruptSpasReloadForShot,
   preserveReconciledVisualPosition,
   recordPendingInput,
+  reconstructReloadState,
   replayUnacknowledgedInputs,
 } from "../src/shared/prediction";
 import {
@@ -18,12 +22,86 @@ import {
   stepPlayer,
   type InputState,
 } from "../src/shared/sim";
+import type { WeaponDefinition } from "../src/shared/weapons";
 
 const map = parsePmsMap(
   await Bun.file("../soldat-base-master/shared/maps/ctf_B2b.pms").arrayBuffer(),
 );
 
 describe("acknowledged-input prediction", () => {
+  test("reconstructs SPAS snapshots as interruptible 26-tick shell phases", () => {
+    const weapon = spas12();
+    const reload = reconstructReloadState(
+      {
+        reloading: true,
+        reloadProgress: 0.25,
+        weaponIndex: weapon.index,
+        ammoInClip: 2,
+      },
+      weapon,
+    );
+
+    expect(reload).toEqual({
+      reloadTimer: (SOLDAT_SPAS_SHELL_RELOAD_TICKS / 60) * 0.75,
+      reloadDuration: SOLDAT_SPAS_SHELL_RELOAD_TICKS / 60,
+      reloadWeaponIndex: weapon.index,
+      reloadAmmo: weapon.ammo,
+      reloadShellByShell: true,
+    });
+  });
+
+  test("retains the SPAS fire-interval delay before its first empty-clip shell", () => {
+    const weapon = spas12();
+    const reload = reconstructReloadState(
+      {
+        reloading: true,
+        reloadProgress: 0.5,
+        weaponIndex: weapon.index,
+        ammoInClip: 0,
+      },
+      weapon,
+    );
+
+    const firstShellTicks = weapon.fireIntervalTicks + SOLDAT_SPAS_SHELL_RELOAD_TICKS;
+    expect(reload.reloadDuration).toBe(firstShellTicks / 60);
+    expect(reload.reloadTimer).toBe(firstShellTicks / 120);
+    expect(reload.reloadShellByShell).toBe(true);
+  });
+
+  test("interrupts a SPAS shell reload only when an inserted shell can fire", () => {
+    const weapon = spas12();
+    const player = createPlayer("spas", "Spas", "#fff", map);
+    Object.assign(player, {
+      reloadTimer: SOLDAT_SPAS_SHELL_RELOAD_TICKS / 60,
+      reloadDuration: SOLDAT_SPAS_SHELL_RELOAD_TICKS / 60,
+      reloadWeaponIndex: weapon.index,
+      reloadAmmo: weapon.ammo,
+      reloadShellByShell: true,
+      ammoByWeapon: { [weapon.index]: 1 },
+    });
+
+    expect(canInterruptSpasReloadForShot(player, weapon)).toBe(true);
+    expect(interruptSpasReloadForShot(player, weapon)).toBe(true);
+    expect(player).toMatchObject({
+      reloadTimer: 0,
+      reloadDuration: 0,
+      reloadWeaponIndex: undefined,
+      reloadAmmo: 0,
+      reloadShellByShell: false,
+      ammoByWeapon: { [weapon.index]: 1 },
+    });
+
+    player.reloadTimer = SOLDAT_SPAS_SHELL_RELOAD_TICKS / 60;
+    player.reloadDuration = player.reloadTimer;
+    player.reloadWeaponIndex = weapon.index;
+    player.reloadAmmo = weapon.ammo;
+    player.reloadShellByShell = true;
+    player.ammoByWeapon[weapon.index] = 0;
+    expect(canInterruptSpasReloadForShot(player, weapon)).toBe(false);
+    expect(interruptSpasReloadForShot(player, weapon)).toBe(false);
+    expect(player.reloadTimer).toBeGreaterThan(0);
+  });
+
   test("interpolates toward the collision-resolved endpoint at a map seam", () => {
     const player = createPlayer("local", "Local", "#fff", map);
     Object.assign(player, {
@@ -203,3 +281,28 @@ describe("acknowledged-input prediction", () => {
     expect(correction.y).toBeCloseTo(-4, 12);
   });
 });
+
+function spas12(): WeaponDefinition {
+  return {
+    index: 4,
+    id: "spas-12",
+    name: "Spas-12",
+    damage: 1.22,
+    fireIntervalTicks: 32,
+    ammo: 7,
+    reloadTimeTicks: 175,
+    speed: 14,
+    bulletStyle: 3,
+    startUpTimeTicks: 0,
+    bink: 0,
+    movementAcc: 0,
+    bulletSpread: 0.8,
+    recoil: 0,
+    push: 0.0188,
+    inheritedVelocity: 0.5,
+    modifierHead: 1.1,
+    modifierChest: 0.95,
+    modifierLegs: 0.85,
+    fireMode: 2,
+  };
+}

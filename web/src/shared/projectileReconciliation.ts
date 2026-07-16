@@ -1,4 +1,4 @@
-import type { SnapshotProjectile } from "./protocol";
+import type { ServerGameEvent, SnapshotProjectile } from "./protocol";
 
 export const PROJECTILE_CORRECTION_HALF_LIFE_SECONDS = 0.06;
 
@@ -13,6 +13,21 @@ export function projectilePredictionKey(
   projectile: Pick<SnapshotProjectile, "ownerId" | "fireId" | "pelletIndex">,
 ): string {
   return `${projectile.ownerId}:${projectile.fireId}:${projectile.pelletIndex}`;
+}
+
+/**
+ * Reliable terminal events close the sub-snapshot window where an owner's
+ * locally simulated knife can hit a sprite before it ever appears in a 20 Hz
+ * authoritative snapshot.
+ */
+export function matchesProjectileTermination(
+  projectile: Pick<SnapshotProjectile, "ownerId" | "fireId" | "bulletStyle">,
+  event: Pick<ServerGameEvent, "kind" | "playerId" | "fireId" | "bulletStyle">,
+): boolean {
+  return event.kind === "projectileTerminate" &&
+    event.playerId === projectile.ownerId &&
+    event.fireId === projectile.fireId &&
+    event.bulletStyle === projectile.bulletStyle;
 }
 
 /** Consume cumulative fire IDs in order even when intermediate inputs drop. */

@@ -32,6 +32,7 @@
             <label class="check"><input id="shuffleModes" type="checkbox" /><span>Shuffle all modes after each round</span></label>
             <label><span>Map</span><select id="roomMap"></select></label>
             <label class="check"><input id="rotateMaps" type="checkbox" /><span>Rotate through maps after each round</span></label>
+            <label class="check"><input id="roomKitsEnabled" type="checkbox" checked /><span>Spawn map health and grenade crates</span></label>
             <div class="compact-fields">
               <label><span>Score limit</span><input id="roomScoreLimit" type="number" min="1" max="500" value="30" /></label>
               <label><span>Minutes</span><input id="roomTimeLimit" type="number" min="1" max="60" value="10" /></label>
@@ -67,7 +68,7 @@
         </label>
         <label>
           <span>Team</span>
-          <select id="teamSelect"><option value="1">Alpha</option><option value="2">Bravo</option><option value="3">Charlie</option><option value="4">Delta</option></select>
+          <select id="teamSelect"><option value="0">Solo</option><option value="1">Alpha</option><option value="2">Bravo</option><option value="3">Charlie</option><option value="4">Delta</option></select>
         </label>
         <label>
           <span>Player name</span>
@@ -81,7 +82,7 @@
         <div><dt>Round</dt><dd id="roundStatus">--</dd></div>
         <div><dt>Performance</dt><dd><span id="fps">--</span> fps · <span id="frameMs">-- ms</span></dd></div>
       </dl>
-      <p class="config-hint">Q changes weapon · F drops or throws · walk over an unarmed pickup to take it. Press Escape to return.</p>
+      <p class="config-hint">1/2 select primary/knife · Q or wheel toggles them · choose a new primary or team here anytime · F drops or throws · run, then hold S + direction to roll · jump during a backward roll to backflip. Press Escape to return.</p>
       <button id="leaveRoom" type="button">Leave room</button>
     </aside>
     <script type="module" src="/client.js"></script>

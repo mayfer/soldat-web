@@ -5,13 +5,111 @@ import {
   type SimPlayer,
   type StepPlayerOptions,
 } from "./sim";
+import {
+  fireIntervalSeconds,
+  reloadSeconds,
+  type WeaponDefinition,
+} from "./weapons";
 
 export const PREDICTION_TICK_SECONDS = 1 / 60;
 export const MAX_PENDING_INPUTS = 240;
 export const VISUAL_CORRECTION_HALF_LIFE_SECONDS = 0.05;
 export const VISUAL_CORRECTION_SNAP_DISTANCE = 64;
+/** Reload POA inserts a SPAS shell when frame 14 is reached at speed 2. */
+export const SOLDAT_SPAS_SHELL_RELOAD_TICKS = 26;
 
 export type VisualCorrection = { x: number; y: number };
+
+export type ReloadSnapshotState = {
+  reloading: boolean;
+  reloadProgress: number;
+  weaponIndex: number;
+  ammoInClip: number;
+};
+
+export type ReconstructedReloadState = Pick<
+  SimPlayer,
+  | "reloadTimer"
+  | "reloadDuration"
+  | "reloadWeaponIndex"
+  | "reloadAmmo"
+  | "reloadShellByShell"
+>;
+
+/**
+ * Rebuilds the reload phase represented by a compact player snapshot.
+ *
+ * SPAS does not use its configured 175-tick clip reload. Control.pas inserts
+ * one shell every 26 ticks and lets Fire interrupt between insertions. Its
+ * empty-clip phase first waits out the 32-tick fire interval, matching the
+ * authoritative startReload state used by the shared simulation.
+ */
+export function reconstructReloadState(
+  snapshot: ReloadSnapshotState,
+  weapon: WeaponDefinition | undefined,
+): ReconstructedReloadState {
+  if (!snapshot.reloading || weapon === undefined) {
+    return emptyReloadState();
+  }
+
+  const shellByShell = weapon.name === "Spas-12";
+  const reloadDuration = shellByShell
+    ? SOLDAT_SPAS_SHELL_RELOAD_TICKS / 60 +
+      (snapshot.ammoInClip <= 0 ? fireIntervalSeconds(weapon) : 0)
+    : reloadSeconds(weapon);
+  const progress = Number.isFinite(snapshot.reloadProgress)
+    ? Math.min(1, Math.max(0, snapshot.reloadProgress))
+    : 0;
+
+  return {
+    reloadTimer: reloadDuration * (1 - progress),
+    reloadDuration,
+    reloadWeaponIndex: snapshot.weaponIndex,
+    reloadAmmo: weapon.ammo,
+    reloadShellByShell: shellByShell,
+  };
+}
+
+/** Native SPAS can fire any already-inserted shell during its reload loop. */
+export function canInterruptSpasReloadForShot(
+  player: Pick<SimPlayer, "reloadTimer" | "reloadShellByShell" | "ammoByWeapon">,
+  weapon: Pick<WeaponDefinition, "index" | "name">,
+): boolean {
+  return weapon.name === "Spas-12" &&
+    player.reloadShellByShell === true &&
+    player.reloadTimer > 0 &&
+    (player.ammoByWeapon[weapon.index] ?? 0) > 0;
+}
+
+/** Clears the local reload phase only once a valid predicted shot is minted. */
+export function interruptSpasReloadForShot(
+  player: Pick<
+    SimPlayer,
+    | "reloadTimer"
+    | "reloadDuration"
+    | "reloadWeaponIndex"
+    | "reloadAmmo"
+    | "reloadShellByShell"
+    | "ammoByWeapon"
+  >,
+  weapon: Pick<WeaponDefinition, "index" | "name">,
+): boolean {
+  if (!canInterruptSpasReloadForShot(player, weapon)) {
+    return false;
+  }
+  Object.assign(player, emptyReloadState());
+  return true;
+}
+
+function emptyReloadState(): ReconstructedReloadState {
+  return {
+    reloadTimer: 0,
+    reloadDuration: 0,
+    reloadWeaponIndex: undefined,
+    reloadAmmo: 0,
+    reloadShellByShell: false,
+  };
+}
 
 /**
  * Interpolates toward the next collision-resolved Soldat tick. A raw Euler

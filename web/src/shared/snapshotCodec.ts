@@ -7,7 +7,7 @@ import type {
 import type { SoldatAnimationName } from "./sim";
 import { GAME_MODES, MODE_LABELS, type FlagKind, type FlagStatus, type RoundState } from "./gameModes";
 
-const MAGIC = new Uint8Array([0x53, 0x4e, 0x50, 0x08]); // "SNP" + codec version 8
+const MAGIC = new Uint8Array([0x53, 0x4e, 0x50, 0x0d]); // "SNP" + codec version 13
 const MAX_ITEMS = 0xffff;
 const MAX_STRINGS = 0xffff;
 const SOLDAT_TICKS_PER_SECOND = 60;
@@ -30,6 +30,7 @@ const ANIMATIONS: SoldatAnimationName[] = [
   "throwWeapon",
   // Append new animation IDs so recorded v7 values retain their numbering.
   "punch",
+  "throw",
 ];
 const ANIMATION_IDS = new Map(ANIMATIONS.map((animation, index) => [animation, index]));
 const textEncoder = new TextEncoder();
@@ -202,7 +203,8 @@ function writePlayer(
       (Number(player.direction < 0) << 3) |
       (Number(player.wasJumping) << 4) |
       (Number(player.wasRunningLeft) << 5) |
-      (Number(player.proneDirection < 0) << 6),
+      (Number(player.proneDirection < 0) << 6) |
+      (Number(player.grenadeCanThrow) << 7),
   );
   writer.u32(player.inputSeq);
   writer.f32(player.forceX);
@@ -223,6 +225,10 @@ function writePlayer(
   writer.u8(animationId(player.bodyAnimation));
   writer.u16(player.bodyFrame);
   writer.u16(player.bodyFrameTick);
+  writer.u16(player.poseLegsFrame);
+  writer.u16(player.poseBodyFrame);
+  writer.f32(player.poseOffsetX);
+  writer.f32(player.poseOffsetY);
   writer.f32(player.retainedPoint15X);
   writer.f32(player.retainedPoint15Y);
   writer.f32(player.retainedPoint16X);
@@ -266,6 +272,10 @@ function readPlayer(reader: ByteReader, strings: string[]): SnapshotPlayer {
   const bodyAnimation = readAnimation(reader);
   const bodyFrame = reader.u16();
   const bodyFrameTick = reader.u16();
+  const poseLegsFrame = reader.u16();
+  const poseBodyFrame = reader.u16();
+  const poseOffsetX = reader.f32();
+  const poseOffsetY = reader.f32();
   const retainedPoint15X = reader.f32();
   const retainedPoint15Y = reader.f32();
   const retainedPoint16X = reader.f32();
@@ -299,6 +309,7 @@ function readPlayer(reader: ByteReader, strings: string[]): SnapshotPlayer {
     wasJumping: (flags & 16) !== 0,
     wasRunningLeft: (flags & 32) !== 0,
     proneDirection: (flags & 64) !== 0 ? -1 : 1,
+    grenadeCanThrow: (flags & 128) !== 0,
     weaponIndex,
     primaryWeaponIndex,
     secondaryWeaponIndex,
@@ -313,6 +324,10 @@ function readPlayer(reader: ByteReader, strings: string[]): SnapshotPlayer {
     bodyAnimation,
     bodyFrame,
     bodyFrameTick,
+    poseLegsFrame,
+    poseBodyFrame,
+    poseOffsetX,
+    poseOffsetY,
     retainedPoint15X,
     retainedPoint15Y,
     retainedPoint16X,
@@ -333,28 +348,60 @@ function writeProjectile(
   writer.f32(projectile.y);
   writer.f32(projectile.previousX);
   writer.f32(projectile.previousY);
+  writer.u16(projectile.timeoutTicks);
   writer.f32(projectile.radius);
   writer.u16(projectile.weaponIndex);
   writer.u16(stringId(strings, projectile.weaponName));
   writer.u8(projectile.bulletStyle);
+  if (projectile.bulletStyle === 13) {
+    if (projectile.vx === undefined || projectile.vy === undefined) {
+      throw new Error("Thrown-knife snapshots require authoritative velocity");
+    }
+    // As with players, preserve native binary32 velocity per tick over the
+    // wire; converting the rounded px/s value directly would add drift.
+    writer.f32(projectile.vx / SOLDAT_TICKS_PER_SECOND);
+    writer.f32(projectile.vy / SOLDAT_TICKS_PER_SECOND);
+  }
   writer.u16(stringId(strings, projectile.color));
 }
 
 function readProjectile(reader: ByteReader, strings: string[]): SnapshotProjectile {
+  const id = reader.u32();
+  const ownerId = readString(reader, strings);
+  const fireId = reader.u32();
+  const pelletIndex = reader.u8();
+  const x = reader.f32();
+  const y = reader.f32();
+  const previousX = reader.f32();
+  const previousY = reader.f32();
+  const timeoutTicks = reader.u16();
+  const radius = reader.f32();
+  const weaponIndex = reader.u16();
+  const weaponName = readString(reader, strings);
+  const bulletStyle = reader.u8();
+  const velocity = bulletStyle === 13
+    ? {
+        vx: reader.f32() * SOLDAT_TICKS_PER_SECOND,
+        vy: reader.f32() * SOLDAT_TICKS_PER_SECOND,
+      }
+    : {};
+  const color = readString(reader, strings);
   return {
-    id: reader.u32(),
-    ownerId: readString(reader, strings),
-    fireId: reader.u32(),
-    pelletIndex: reader.u8(),
-    x: reader.f32(),
-    y: reader.f32(),
-    previousX: reader.f32(),
-    previousY: reader.f32(),
-    radius: reader.f32(),
-    weaponIndex: reader.u16(),
-    weaponName: readString(reader, strings),
-    bulletStyle: reader.u8(),
-    color: readString(reader, strings),
+    id,
+    ownerId,
+    fireId,
+    pelletIndex,
+    x,
+    y,
+    previousX,
+    previousY,
+    timeoutTicks,
+    ...velocity,
+    radius,
+    weaponIndex,
+    weaponName,
+    bulletStyle,
+    color,
   };
 }
 
@@ -366,13 +413,69 @@ function writePickup(writer: ByteWriter, pickup: SnapshotWeaponPickup, strings: 
   writer.f32(pickup.x); writer.f32(pickup.y);
   writer.f32(pickup.vx); writer.f32(pickup.vy);
   writer.u16(pickup.ageTicks);
+  if (pickup.weaponName === "Combat Knife") {
+    if (
+      pickup.oldX === undefined || pickup.oldY === undefined ||
+      pickup.point2X === undefined || pickup.point2Y === undefined ||
+      pickup.point2OldX === undefined || pickup.point2OldY === undefined
+    ) {
+      throw new Error("Combat Knife pickup snapshots require current/old skeleton endpoints");
+    }
+    writer.f32(pickup.oldX);
+    writer.f32(pickup.oldY);
+    writer.f32(pickup.point2X);
+    writer.f32(pickup.point2Y);
+    writer.f32(pickup.point2OldX);
+    writer.f32(pickup.point2OldY);
+    writer.u8((pickup.flipped ? 1 : 0) | (pickup.staticType ? 2 : 0));
+    writer.u8(pickup.ownerTeam ?? 0);
+  }
 }
 
 function readPickup(reader: ByteReader, strings: string[]): SnapshotWeaponPickup {
+  const id = reader.u32();
+  const weaponIndex = reader.u16();
+  const weaponName = readString(reader, strings);
+  const ammo = reader.u16();
+  const x = reader.f32();
+  const y = reader.f32();
+  const vx = reader.f32();
+  const vy = reader.f32();
+  const ageTicks = reader.u16();
+  const point2 = weaponName === "Combat Knife"
+    ? {
+        oldX: reader.f32(),
+        oldY: reader.f32(),
+        point2X: reader.f32(),
+        point2Y: reader.f32(),
+        point2OldX: reader.f32(),
+        point2OldY: reader.f32(),
+        ...readKnifePickupFlags(reader),
+      }
+    : {};
   return {
-    id: reader.u32(), weaponIndex: reader.u16(), weaponName: readString(reader, strings),
-    ammo: reader.u16(), x: reader.f32(), y: reader.f32(), vx: reader.f32(), vy: reader.f32(),
-    ageTicks: reader.u16(),
+    id,
+    weaponIndex,
+    weaponName,
+    ammo,
+    x,
+    y,
+    vx,
+    vy,
+    ageTicks,
+    ...point2,
+  };
+}
+
+function readKnifePickupFlags(reader: ByteReader): Pick<
+  SnapshotWeaponPickup,
+  "flipped" | "staticType" | "ownerTeam"
+> {
+  const flags = reader.u8();
+  return {
+    flipped: (flags & 1) !== 0,
+    staticType: (flags & 2) !== 0,
+    ownerTeam: reader.u8() as SnapshotWeaponPickup["ownerTeam"],
   };
 }
 
