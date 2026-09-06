@@ -37,6 +37,7 @@ import {
   reloadProgressForPlayer,
   SOLDAT_DEFAULT_HEALTH,
   spawnProjectile,
+  startReload,
   stepPlayer,
   stepProjectile,
   stepThrownKnifeTick,
@@ -546,12 +547,18 @@ export class GameRoom {
           break;
         }
         const previousWeapon = player.weaponIndex;
+        const primaryChanged = player.primaryWeaponIndex !== weapon.index;
         const knife = this.weaponIndex("Combat Knife", DEFAULT_WEAPON_INDEX);
         player.preferredPrimaryWeaponIndex = weapon.index;
         player.primaryWeaponIndex = weapon.index;
         player.secondaryWeaponIndex = this.weaponAllowed(knife) ? knife : this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX);
-        player.ammoByWeapon[weapon.index] = weapon.ammo;
         switchWeapon(player, weapon.index, this.weapons);
+        if (primaryChanged) {
+          // A live loadout replacement must earn its ammo through a reload,
+          // even if this weapon was previously equipped with a full magazine.
+          player.ammoByWeapon[weapon.index] = 0;
+          startReload(player, weapon);
+        }
         player.input.weaponIndex = weapon.index;
         this.broadcastEvent({
           kind: "weaponSwitch",
@@ -562,6 +569,17 @@ export class GameRoom {
           weaponName: weapon.name,
           sound: weaponSwitchSound(previousWeapon, weapon.index),
         });
+        if (primaryChanged) {
+          this.broadcastEvent({
+            kind: "reload",
+            x: player.x,
+            y: player.y,
+            playerId: player.id,
+            weaponIndex: weapon.index,
+            weaponName: weapon.name,
+            sound: reloadSoundForWeapon(weapon),
+          });
+        }
         break;
       }
       case "team": {

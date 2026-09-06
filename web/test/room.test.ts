@@ -686,7 +686,8 @@ describe("live loadout and team selection", () => {
       preferredPrimaryWeaponIndex: m79.index,
       secondaryWeaponIndex: knife.index,
     });
-    expect(player.ammoByWeapon[m79.index]).toBe(m79.ammo);
+    expect(player.ammoByWeapon[m79.index]).toBe(0);
+    expect(player.reloadTimer).toBe(m79.reloadTimeTicks / 60);
     expect(messages).toContainEqual(expect.objectContaining({
       type: "event",
       event: expect.objectContaining({

@@ -3757,6 +3757,7 @@ function selectWeapon(index: number): void {
     return;
   }
   const previousWeaponIndex = selectedWeaponIndex;
+  if (previousWeaponIndex === index) return;
   selectedWeaponIndex = index;
   input.weaponIndex = index;
   weaponSelect.value = String(index);
@@ -3793,9 +3794,10 @@ function selectWeaponFromMenu(index: number): void {
   localPredicted.primaryWeaponIndex = index;
   localPredicted.preferredPrimaryWeaponIndex = index;
   localPredicted.secondaryWeaponIndex = knife && currentWeaponChoices().some(choice => choice.index === knife.index) ? knife.index : weapons.find(weapon => weapon.name === "Punch")!.index;
-  localPredicted.ammoByWeapon[index] = weapon.ammo;
+  localPredicted.ammoByWeapon[index] = 0;
   net?.send({ type: "loadout", primaryWeaponIndex: index });
   selectWeapon(index);
+  startReload(localPredicted, weapon);
 }
 
 function switchOwnedWeapon(): void {
