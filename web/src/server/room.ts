@@ -1,3 +1,7 @@
+import { effectiveWeaponIds, selectableWeapon, ROOM_WEAPON_IDS } from "../shared/weaponRules";
+import type { Identity } from "./auth";
+import type { StatsStore } from "./stats";
+import { RoundStats } from "./roundStats";
 import type {
   ClientMessage,
   ServerMessage,
@@ -56,7 +60,7 @@ import {
   weaponByIndex,
   type WeaponDefinition,
 } from "../shared/weapons";
-import { BASE_ROOT, DEFAULT_MAP, loadMap, normalizeMapName } from "./maps";
+import { BASE_ROOT, DEFAULT_MAP, loadMap } from "./maps";
 import { loadGostekAnimations } from "./gostekAnimations";
 import {
   controlBot,
@@ -91,6 +95,9 @@ import {
 } from "../shared/kitPickups";
 
 export type RoomConnection = {
+  /** Trusted server identity; never supplied by a gameplay packet. */
+  identity?: Identity;
+  roomId?: string;
   id: string;
   transport: TransportName;
   sendReliable: (message: string) => void;
@@ -118,6 +125,7 @@ const INTERMISSION_TICKS = 5 * 60;
 const MAP_KIT_RESPAWN_TICKS = 20 * 60;
 
 export type GameRoomOptions = {
+  stats?: StatsStore;
   id?: string;
   config?: RoomConfig;
   permanent?: boolean;
@@ -182,6 +190,7 @@ export class GameRoom {
   private lastClockAt = 0;
   private timer: Timer | undefined;
   private mode: GameMode;
+  private readonly stats: RoundStats;
   private roundNumber = 1;
   private roundTicksRemaining: number;
   private intermissionTicks = 0;
@@ -197,6 +206,7 @@ export class GameRoom {
     botProfiles: BotProfile[],
     options: GameRoomOptions,
   ) {
+    this.stats = new RoundStats(options.stats);
     this.id = options.id ?? "general";
     this.config = options.config ?? { ...DEFAULT_ROOM_CONFIG, maps: [DEFAULT_MAP] };
     this.permanent = options.permanent ?? false;
@@ -270,6 +280,8 @@ export class GameRoom {
   }
 
   removeConnection(id: string): void {
+    const departing = this.players.get(id);
+    if (departing) this.stats.leave(departing);
     this.dropObjectiveForPlayer(id);
     this.connections.delete(id);
     this.players.delete(id);
@@ -311,15 +323,19 @@ export class GameRoom {
     player.preferredPrimaryWeaponIndex = favorite;
     player.simulationTick = this.tick;
     initializePlayerGostekSkeleton(player, this.gostekAnimations);
+    this.resetPlayerWeapons(player);
     this.players.set(id, player);
+    this.stats.join(id, undefined, team);
     this.bots.set(id, createBotBrain(profile, ordinal * 0x9e3779b1));
     this.lastInputTick.set(id, this.tick);
     this.lastFiredClientId.set(id, 0);
     this.lastThrowId.set(id, 0);
-    this.grenadeAmmo.set(id, 1);
+    this.grenadeAmmo.set(id, this.canUseGrenades() ? 1 : 0);
   }
 
   private removeBot(id: string): void {
+    const departing = this.players.get(id);
+    if (departing) this.stats.leave(departing);
     this.dropObjectiveForPlayer(id);
     this.players.delete(id);
     this.bots.delete(id);
@@ -334,8 +350,12 @@ export class GameRoom {
   }
 
   private restoreConfiguredBots(): void {
-    const desired = Math.min(this.config.botCount, Math.max(0, this.config.maxPlayers - this.humanPlayerCount));
-    while (this.bots.size < desired) this.addBot();
+    const desired = Math.max(0, Math.min(this.config.botCount, this.config.maxPlayers) - this.humanPlayerCount);
+    while (this.bots.size < desired) {
+      const before = this.bots.size;
+      this.addBot();
+      if (this.bots.size === before) break;
+    }
     while (this.bots.size > desired) {
       const id = this.bots.keys().next().value as string | undefined;
       if (!id) break;
@@ -401,19 +421,18 @@ export class GameRoom {
           // Air-jet recharge is phased by the global MainTickCounter.
           player.simulationTick = this.tick;
           initializePlayerGostekSkeleton(player, this.gostekAnimations);
+          this.resetPlayerWeapons(player);
           this.players.set(id, player);
           this.lastInputTick.set(id, this.tick);
           this.lastFiredClientId.set(id, 0);
           this.lastThrowId.set(id, 0);
-          this.grenadeAmmo.set(id, 1);
+          this.grenadeAmmo.set(id, this.canUseGrenades() ? 1 : 0);
         }
+        this.restoreConfiguredBots();
+        this.stats.join(id, this.connections.get(id)?.identity, player.team);
         this.helloReceived.add(id);
         if (typeof message.name === "string" && message.name.trim()) {
           player.name = message.name.trim().slice(0, 22);
-        }
-        const requestedMap = message.map === undefined ? this.mapName : await normalizeMapName(message.map);
-        if (message.map !== undefined && requestedMap !== this.mapName) {
-          this.send(id, { type: "notice", message: "This room's map is controlled by its round policy" });
         }
         if (isFirstHello) {
           const connection = this.connections.get(id);
@@ -428,6 +447,7 @@ export class GameRoom {
             tick: this.tick,
             transport: connection.transport,
             roomId: this.id,
+            allowedWeapons: this.config.allowedWeapons ?? [...ROOM_WEAPON_IDS],
           });
           this.send(id, {
             type: "mapChanged",
@@ -518,7 +538,7 @@ export class GameRoom {
       case "loadout": {
         const player = this.players.get(id);
         const weapon = this.weapons[message.primaryWeaponIndex];
-        if (!player || this.mode === "knifeDeathmatch" || !isLoadoutPrimaryWeapon(weapon)) {
+        if (!player || !isLoadoutPrimaryWeapon(weapon) || !this.weaponAllowed(weapon.index)) {
           this.send(id, {
             type: "notice",
             message: "That primary weapon is not available in this mode",
@@ -529,7 +549,7 @@ export class GameRoom {
         const knife = this.weaponIndex("Combat Knife", DEFAULT_WEAPON_INDEX);
         player.preferredPrimaryWeaponIndex = weapon.index;
         player.primaryWeaponIndex = weapon.index;
-        player.secondaryWeaponIndex = knife;
+        player.secondaryWeaponIndex = this.weaponAllowed(knife) ? knife : this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX);
         player.ammoByWeapon[weapon.index] = weapon.ammo;
         switchWeapon(player, weapon.index, this.weapons);
         player.input.weaponIndex = weapon.index;
@@ -617,6 +637,19 @@ export class GameRoom {
     return this.weapons.find((weapon) => weapon.name === name)?.index ?? fallback;
   }
 
+  private weaponAllowed(index: number): boolean {
+    const weapon = this.weapons[index];
+    if (!weapon) return false;
+    const allowed = effectiveWeaponIds(this.mode, this.config.allowedWeapons);
+    if (allowed.includes(weapon.id)) return true;
+    const unrestricted = ROOM_WEAPON_IDS.every(id => allowed.includes(id));
+    return unrestricted && ["Punch", "Rambo Bow", "Flamed Arrows"].includes(weapon.name);
+  }
+
+  private canUseGrenades(): boolean {
+    return effectiveWeaponIds(this.mode, this.config.allowedWeapons).includes("grenade");
+  }
+
   private resetPlayerWeapons(player: SimPlayer): void {
     const knife = this.weaponIndex("Combat Knife", DEFAULT_WEAPON_INDEX);
     const punch = this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX);
@@ -624,20 +657,18 @@ export class GameRoom {
     const preferred = profile
       ? this.weaponIndex(profile.favoriteWeapon, DEFAULT_WEAPON_INDEX)
       : player.preferredPrimaryWeaponIndex ?? DEFAULT_WEAPON_INDEX;
-    const primary = this.mode === "knifeDeathmatch"
-      ? knife
-      : isLoadoutPrimaryWeapon(this.weapons[preferred])
-        ? preferred
-        : DEFAULT_WEAPON_INDEX;
+    const available = this.weapons.filter(weapon => selectableWeapon(weapon) && this.weaponAllowed(weapon.index));
+    const primary = available.find(weapon => weapon.index === preferred)?.index ?? available[0]?.index ?? punch;
     player.preferredPrimaryWeaponIndex = preferred;
     player.primaryWeaponIndex = primary;
-    player.secondaryWeaponIndex = this.mode === "knifeDeathmatch" ? punch : knife;
+    player.secondaryWeaponIndex = primary !== knife && this.weaponAllowed(knife) ? knife : punch;
     player.weaponIndex = primary;
+    player.input.weaponIndex = primary;
     player.ammoByWeapon[primary] = weaponByIndex(this.weapons, primary).ammo;
     player.ammoByWeapon[knife] = weaponByIndex(this.weapons, knife).ammo;
     player.ammoByWeapon[punch] = weaponByIndex(this.weapons, punch).ammo;
     // Default sv_maxgrenades is two; native players enter a life carrying one.
-    this.grenadeAmmo.set(player.id, 1);
+    this.grenadeAmmo.set(player.id, this.canUseGrenades() ? 1 : 0);
   }
 
   private beginWeaponThrow(
@@ -777,6 +808,7 @@ export class GameRoom {
   private stepWeaponPickups(): void {
     const punch = this.weaponIndex("Punch", DEFAULT_WEAPON_INDEX);
     for (const pickup of [...this.weaponPickups.values()]) {
+      if (!this.weaponAllowed(pickup.weaponIndex)) { this.weaponPickups.delete(pickup.id); continue; }
       if (!stepWeaponPickup(pickup, this.map)) {
         this.weaponPickups.delete(pickup.id);
         continue;
@@ -877,7 +909,7 @@ export class GameRoom {
         collector.health = SOLDAT_DEFAULT_HEALTH;
         this.lastMedicalPickupTick.set(collector.id, this.tick);
       } else {
-        this.grenadeAmmo.set(collector.id, 2);
+        this.grenadeAmmo.set(collector.id, this.canUseGrenades() ? 2 : 0);
       }
       const identity = MAP_KIT_SNAPSHOT_IDENTITY[kit.kind];
       this.broadcastEvent({
@@ -1005,7 +1037,10 @@ export class GameRoom {
     const reachedLimit = isTeamMode(this.mode)
       ? Math.max(...this.teamScores) >= scoreLimit
       : [...this.players.values()].some((player) => player.kills >= scoreLimit);
-    if (this.roundTicksRemaining === 0 || reachedLimit) this.intermissionTicks = INTERMISSION_TICKS;
+    if (this.roundTicksRemaining === 0 || reachedLimit) {
+      this.stats.finish(this.mode, this.players.values(), this.teamScores);
+      this.intermissionTicks = INTERMISSION_TICKS;
+    }
   }
 
   private tryTouchObjective(player: SimPlayer, objective: ObjectiveState): void {
@@ -1068,7 +1103,7 @@ export class GameRoom {
     if (objective.kind === "bow") {
       this.ramboWeapons.set(player.id, player.weaponIndex);
       const bow = this.weapons.find((weapon) => weapon.name === "Rambo Bow");
-      if (bow) player.weaponIndex = bow.index;
+      if (bow && this.weaponAllowed(bow.index)) player.weaponIndex = bow.index;
     }
     this.broadcast({ type: "notice", message: `${player.name} took the ${objective.kind === "yellow" ? "Yellow Flag" : objective.kind === "bow" ? "Rambo Bow" : `${objective.kind} flag`}` });
     this.broadcastEvent({
@@ -1144,6 +1179,7 @@ export class GameRoom {
     // Native self-kills enter the death console but never award a frag.
     if (victim?.id === killer.id) return;
     if (victim && isTeamMode(this.mode) && victim.team === killer.team) return;
+    const previousScore = killer.kills;
     switch (this.mode) {
       case "pointmatch":
         {
@@ -1168,9 +1204,11 @@ export class GameRoom {
       default:
         killer.kills += 1;
     }
+    this.stats.record(killer.id, { kills: 1, points: killer.kills - previousScore });
   }
 
   private async startNextRound(): Promise<void> {
+    this.stats.reset();
     this.roundNumber += 1;
     const nextMode = this.config.modePolicy === "shuffle"
       ? chooseShuffled(this.config.modes, this.mode)
@@ -1188,6 +1226,7 @@ export class GameRoom {
       player.deaths = 0;
       player.team = this.assignTeam();
       player.color = colorForTeam(player.team, player.color);
+      this.stats.join(player.id, this.connections.get(player.id)?.identity, player.team);
     }
     if (nextMap && nextMap !== this.mapName) await this.changeMap(nextMap);
     else {
@@ -1207,6 +1246,11 @@ export class GameRoom {
   }
 
   private pumpClock(now: number): void {
+    if (this.humanPlayerCount === 0) {
+      this.lastClockAt = now;
+      this.clockAccumulator = 0;
+      return;
+    }
     const elapsed = Math.min(
       MAX_CLOCK_CATCHUP_SECONDS,
       Math.max(0, (now - this.lastClockAt) / 1000),
@@ -1260,6 +1304,8 @@ export class GameRoom {
       }
     }
     for (const player of this.players.values()) {
+      if (!this.canUseGrenades()) { player.input.grenade = false; this.grenadeAmmo.set(player.id, 0); }
+      if (!this.weaponAllowed(player.weaponIndex)) player.input.fire = false;
       if (player.health <= 0) {
         // Cancel any shot identities that arrived too late to be legal before
         // death; they must not leak into the next life.
@@ -1496,6 +1542,7 @@ export class GameRoom {
         player.meleeStrikeTick === player.simulationTick;
       if (
         controlsEnabled &&
+        this.weaponAllowed(equippedWeapon.index) &&
         (meleeStrike ||
           (authoritativeFireId !== undefined && player.fireCooldown <= 0))
       ) {
@@ -1752,6 +1799,8 @@ export class GameRoom {
   }
 
   private broadcastEvent(event: Omit<ServerGameEvent, "id">): void {
+    if (event.kind === "death" && event.targetId) this.stats.record(event.targetId, { deaths: 1 });
+    if (event.kind === "objectiveCapture" && event.playerId) this.stats.record(event.playerId, { flags: 1 });
     this.broadcast({
       type: "event",
       event: {

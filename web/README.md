@@ -65,6 +65,105 @@ validity is no more than 14 days. Production deployment should give the native
 HTTP/3 listener an intentionally managed short-lived certificate and apply an
 explicit origin/admission policy before exposing it publicly.
 
+## Sign in with X
+
+Public rooms require X login to create or join. Public player names are
+`@username`, enforced on the server for both WebSocket and WebTransport, including
+subsequent rename packets. Private rooms use manually entered names and do not
+require X login. Room lists and room configuration are readable without login.
+
+1. In the [X Developer Console](https://developer.x.com/), enable OAuth 2.0 user
+   authentication for a **Web App**. Keep **Request email from users** disabled.
+2. Register the exact callback URL, such as
+   `http://localhost:3000/auth/x/callback` for local development or
+   `https://your-host.example/auth/x/callback` for deployment.
+3. Set `AUTH_PUBLIC_URL` to that site's origin, and set `X_CLIENT_ID` and
+   `X_CLIENT_SECRET` in `web/.env` or the server environment. These are OAuth 2.0
+   credentials, not the OAuth 1.0 API key/secret. Restart the server.
+
+The implementation follows [X's OAuth 2.0 PKCE flow](https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code)
+with S256, browser-bound state, and the `tweet.read users.read` scopes used for
+`GET /2/users/me`. It never requests `users.email`, email fields, write scopes,
+or offline access. Only the X account ID and username are retained; provider
+access tokens and other profile fields are discarded after login.
+
+Sessions use HttpOnly, SameSite=Lax cookies (Secure on HTTPS). They expire after
+seven days and are held in server memory, so restarting the server signs everyone
+out. This is intended for the existing single-process room server. Each transport
+connection uses a single-use, 60-second admission ticket from the authenticated
+HTTP session for public rooms, or its room/name grant for private rooms. Sign out
+invalidates the X session and its public-room tickets.
+
+## Create and share rooms
+
+Open `/room` to create a room using the existing title, visibility, mode, map,
+rotation, score/time limits, player limits, Max bots, allowed weapons, and kit settings. New rooms get a
+share URL such as `/room/friends-night-<random-id>`. The random suffix prevents
+collisions, including concurrent creation with the same title. The original
+lobby's creation form uses the same flow. Maps are selected by the room server
+from its creation configuration and round rotation policy. Join URLs contain
+only the room path; old `/?room=general&map=...` bookmarks redirect to
+`/room/general`, and client-provided map fields in join packets are ignored.
+
+- **Private:** anyone can create one and anyone holding its URL can join. It is
+  excluded from global room lists. Every visitor must enter/confirm a name,
+  including visitors already signed in with X. Their X username (or the last
+  name used in that tab for this room) can prefill the input, but the name stays
+  editable. Names are 1–22 characters with no `@` or control characters; duplicate
+  names are allowed and carry no global identity guarantee. Private participation
+  does not change the visitor's X session or contribute to global account stats.
+- **Public:** requires X login for both creation and admission. A shared public
+  URL preserves the destination through OAuth and uses the verified `@username`.
+- The private entry screen and in-game settings include the room URL and a
+  **Copy link** button. No extra query key is needed: the unlisted room ID is the
+  invitation. Private rooms can appear in that browser's remembered private list,
+  but never in the global public list.
+- Each game ticket is single-use, expires in 60 seconds, and authorizes exactly
+  one room and one name. Private tickets work without a login cookie; public
+  tickets depend on an active X session. Tickets cannot be used to switch rooms.
+- Rooms retain the existing in-memory lifetime: restarting the server removes
+  rooms and invalidates their share URLs. Persisted global stats remain intact.
+
+The old global `?username=...` login bypass is removed. Manual entry is available
+only through a private room link. When X credentials are not configured, private
+room creation/play still works, while public creation/play remains unavailable.
+
+## Global statistics
+
+Open `/stats` on the same server for the public, read-only global dashboard.
+It shows lifetime player totals and a searchable, sortable leaderboard for
+kills, deaths, points, flag captures, games won, and games lost. Results combine
+public rooms and refresh every 15 seconds. Private-room names are unverified and
+do not contribute to global account stats. The lobby shows ten leaderboard slots
+with a button to reveal 50 more at a time; the in-game HUD shows the top three. `GET /api/stats` supplies the data; it does not accept writes
+or reveal account IDs, session tokens, or private room details.
+
+Stats are recorded by the authoritative room server, starting with this feature;
+previous sessions cannot be reconstructed. The SQLite database defaults to
+`web/data/stats.sqlite` (ignored by Git). Set `STATS_DB_PATH` to use another path.
+Keep the database on persistent storage and include its WAL/SHM sidecars when
+backing up a running server, or stop the server before copying it. No external
+database or extra dependency is required.
+
+- **Kills:** enemy kills, separately from score; self-kills/friendly kills do not
+  count. **Deaths:** includes combat and map/self deaths.
+- **Points:** changes in the mode's individual score, including Pointmatch
+  multipliers and Rambomatch penalties. Team-only objective points are not
+  duplicated into individual points.
+- **Flags:** completed CTF/Infiltration captures, not pickups or returns.
+- **Won/lost:** one result per account at round completion. Solo modes compare
+  round points (combined across reconnects/tabs); team modes compare team scores.
+  Ties award neither. Departed players get a loss at completion unless they have
+  rejoined. Empty, solo-practice, and one-team rounds do not award results.
+  A round interrupted by a server restart has no win/loss result; combat totals
+  already recorded remain saved. Intermission actions do not count.
+- X records use the stable X account ID, so usernames can change without losing
+  history. Any previously recorded legacy URL-bypass rows remain marked as
+  **GUEST**; new private-room names do not create global records.
+- Bots do not get leaderboard rows. Human actions against bots and rounds with
+  bot opponents do count. The totals for games won/lost are player results, while
+  completed rounds counts each contested round once.
+
 ## Verify
 
 ```sh
@@ -80,8 +179,9 @@ Useful narrower checks are `bun run test` and `bun run typecheck`.
   exact 60 Hz ticks.
 - Room-selected bots load the original `.bot` profiles and run the native
   `AI.pas` distance-band and PMS-waypoint decisions on that same authoritative
-  tick. Bots are soft occupants: a joining human evicts one before the room is
-  considered full, and the configured bot population returns when space opens.
+  tick. Max bots is a target total population: with a setting of four, one human
+  gets three bots, and four humans get none. Bots return as humans leave. Rooms
+  with no humans pause simulation and resume without catching up idle time.
 - The native `@fails-components/webtransport` HTTP/3 listener connects each
   WebTransport session to the room registry; the versioned hello then routes
   it directly to the selected authoritative room. There is no WebSocket proxy
@@ -109,16 +209,20 @@ Useful narrower checks are `bun run test` and `bun run typecheck`.
   source `Skeleton.Pos[15]` bullet origin, and local fire prediction keep the
   same pre-`DoAnimation` phase across reconciliation.
 - The lobby exposes public rooms, locally remembered private rooms, and a
-  permanent General Admission room. Empty public rooms remain joinable but are
-  grouped below active/default rooms. Room creation supports fixed or shuffled
-  game modes and fixed or rotating maps.
+  permanent General Admission, Open Deathmatch, Capture The Flag, Knives Only,
+  and Snipers Only rooms. Each defaults to four players filled by bots. Rooms
+  appear as clickable cards with eight per page. Room creation supports fixed
+  or shuffled game modes and fixed or rotating maps.
 - All seven classic game styles are present: Deathmatch, Pointmatch,
   Teammatch, Capture the Flag, Rambomatch, Infiltration, and Hold the Flag.
   Team/objective state travels in the compact snapshot codec, including flag
   carry/drop/return/capture state and round scores.
-- Room creation also offers Knife-Only Deathmatch. Players spawn with Combat
-  Knife and Punch, Q swaps owned slots, F charges/releases the knife or drops
-  another held weapon, deaths drop weapons, and unarmed players can recover
+- Room creation also offers Knives Only and Snipers Only (Ruger 77 and Barret
+  M82A1). An expanded weapon checklist further restricts each room. The server
+  enforces restrictions on spawns, loadouts, pickups, and attacks. The persistent
+  weapon HUD lists permitted choices: 1–9 and 0 select the first ten, then
+  Alt+number selects the rest. Q swaps owned slots, F charges/releases the knife
+  or drops another held weapon, deaths drop weapons, and unarmed players can recover
   world pickups on the native first-eligible Thing update (update 32).
 - R performs the original manual reload (discarding an ordinary partial clip).
   Hold E through Throw frame 15 and release to toss a frag grenade; strength
@@ -179,3 +283,9 @@ or frames when porting each of those systems.
 
 See `THIRD_PARTY_NOTICES.md` for OpenSoldat's MIT notice, base-content
 attribution, and the unofficial-project disclaimer.
+
+### In-game leaderboards
+
+The login, lobby, and room loading screens show the global leaders by all-time points. During play, the top-right panel shows the top three; click it for the full searchable, sortable leaderboard with all six statistics and pagination. Scores refresh every 15 seconds. Private rooms do not contribute to global totals. `/stats` remains available as a standalone dashboard.
+
+Hold **Tab** during play for the current match scoreboard (players, teams, score, deaths, alive/respawning status, map, round, time, and team totals). Release Tab to return. **Escape** closes the global leaderboard or toggles settings. The match keeps running while either scoreboard is open.

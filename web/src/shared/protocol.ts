@@ -10,7 +10,7 @@ import type { FlagKind, RoundState, RoomConfig, RoomSummary, TeamId } from "./ga
 // v15 adds native E-key frag-grenade input and Throw animation snapshots.
 // Snapshot codec v13 carries that appended animation id while retaining the
 // existing player/projectile/pickup field layout.
-export const PROTOCOL_VERSION = 15;
+export const PROTOCOL_VERSION = 16;
 
 export type TransportName = "websocket" | "webtransport";
 
@@ -18,9 +18,9 @@ export type ClientHelloMessage = {
   type: "hello";
   protocol: number;
   name?: string;
-  map?: string;
   roomId?: string;
   roomToken?: string;
+  authTicket?: string;
 };
 
 export type ClientInputMessage = {
@@ -210,6 +210,7 @@ export type ServerWelcomeMessage = {
   tick: number;
   transport: TransportName;
   roomId: string;
+  allowedWeapons?: string[];
 };
 
 export type ServerMapChangedMessage = {
@@ -264,8 +265,8 @@ export type WebTransportConfigResponse = {
 
 export type RoomListResponse = { rooms: RoomSummary[] };
 export type RoomCreateRequest = Partial<RoomConfig>;
-export type RoomCreateResponse = { room: RoomSummary; token?: string };
-export type RememberedRoomCredential = { id: string; token: string };
+export type RoomCreateResponse = { room: RoomSummary; url: string };
+export type RememberedRoomCredential = { id: string };
 
 export type { WeaponListResponse };
 
@@ -279,9 +280,9 @@ export function parseClientMessage(value: unknown): ClientMessage | undefined {
       if (
         !Number.isSafeInteger(value.protocol) ||
         (value.name !== undefined && typeof value.name !== "string") ||
-        (value.map !== undefined && typeof value.map !== "string") ||
         (value.roomId !== undefined && typeof value.roomId !== "string") ||
-        (value.roomToken !== undefined && typeof value.roomToken !== "string")
+        (value.roomToken !== undefined && typeof value.roomToken !== "string") ||
+        (value.authTicket !== undefined && (typeof value.authTicket !== "string" || value.authTicket.length > 128))
       ) {
         return undefined;
       }
@@ -289,9 +290,9 @@ export function parseClientMessage(value: unknown): ClientMessage | undefined {
         type: "hello",
         protocol: value.protocol as number,
         ...(value.name === undefined ? {} : { name: value.name as string }),
-        ...(value.map === undefined ? {} : { map: value.map as string }),
         ...(value.roomId === undefined ? {} : { roomId: value.roomId as string }),
         ...(value.roomToken === undefined ? {} : { roomToken: value.roomToken as string }),
+        ...(value.authTicket === undefined ? {} : { authTicket: value.authTicket as string }),
       };
     case "input": {
       const input = parseInputState(value.input);

@@ -3,6 +3,10 @@ import { PROTOCOL_VERSION, parseClientMessage } from "../src/shared/protocol";
 import { createEmptyInput } from "../src/shared/sim";
 
 describe("client packet validation", () => {
+  test("discards client map fields from room join packets", () => {
+    expect(parseClientMessage({ type: "hello", protocol: PROTOCOL_VERSION, roomId: "general", map: "Airpirates.pms" }))
+      .toEqual({ type: "hello", protocol: PROTOCOL_VERSION, roomId: "general" });
+  });
   test("accepts each valid packet family", () => {
     expect(
       parseClientMessage({ type: "hello", protocol: PROTOCOL_VERSION, name: "Player" }),

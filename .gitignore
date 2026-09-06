@@ -6,6 +6,7 @@ soldat-source/
 web/node_modules/
 web/dist/
 web/coverage/
+web/data/
 web/.certs/
 web/.playwright-cli/
 web/output/

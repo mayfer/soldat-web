@@ -1,3 +1,5 @@
+import { ROOM_WEAPON_IDS, effectiveWeaponIds } from "./weaponRules";
+
 export const CLASSIC_GAME_MODES = [
   "deathmatch",
   "pointmatch",
@@ -8,7 +10,7 @@ export const CLASSIC_GAME_MODES = [
   "htf",
 ] as const;
 
-export const GAME_MODES = [...CLASSIC_GAME_MODES, "knifeDeathmatch"] as const;
+export const GAME_MODES = [...CLASSIC_GAME_MODES, "knifeDeathmatch", "sniperDeathmatch"] as const;
 
 export type GameMode = (typeof GAME_MODES)[number];
 export type TeamId = 0 | 1 | 2 | 3 | 4;
@@ -28,6 +30,7 @@ export const MODE_LABELS: Record<GameMode, string> = {
   infiltration: "Infiltration",
   htf: "Hold the Flag",
   knifeDeathmatch: "Knife-Only Deathmatch",
+  sniperDeathmatch: "Snipers Only",
 };
 
 export const TEAM_MODES = new Set<GameMode>([
@@ -47,8 +50,10 @@ export type RoomConfig = {
   scoreLimit: number;
   timeLimitMinutes: number;
   maxPlayers: number;
-  /** Desired bot population. Bots yield their slots to joining humans. */
+  /** Population target filled by bots: max(0, botCount - humans). */
   botCount: number;
+  /** Allowed weapon IDs; omitted means all ordinary weapons and grenades. */
+  allowedWeapons?: string[];
   /** Spawn the map-authored medikit and grenade-kit crates. Defaults to native on. */
   kitsEnabled?: boolean;
 };
@@ -135,7 +140,7 @@ export function inferredMapModes(name: string): GameMode[] {
   if (lower.startsWith("ctf_")) return ["ctf"];
   if (lower.startsWith("inf_")) return ["infiltration"];
   if (lower.startsWith("htf_")) return ["htf"];
-  return ["deathmatch", "pointmatch", "teammatch", "rambomatch", "knifeDeathmatch"];
+  return ["deathmatch", "pointmatch", "teammatch", "rambomatch", "knifeDeathmatch", "sniperDeathmatch"];
 }
 
 export function defaultScoreLimit(mode: GameMode): number {
@@ -173,19 +178,29 @@ export function sanitizeRoomConfig(value: unknown, availableMaps: readonly strin
   const modePolicy = input.modePolicy === "shuffle" ? "shuffle" : "fixed";
   const mapPolicy = input.mapPolicy === "rotate" ? "rotate" : "fixed";
   const maxPlayers = boundedInteger(input.maxPlayers, 2, 32, 16);
+  const allowedWeapons = Array.isArray(input.allowedWeapons)
+    ? [...new Set(input.allowedWeapons.filter((id): id is string => typeof id === "string" && (ROOM_WEAPON_IDS as readonly string[]).includes(id)))]
+    : undefined;
+  const chosenModes = modePolicy === "fixed" ? [modes[0] ?? "deathmatch"] : (modes.length ? modes : [...GAME_MODES]);
+  for (const mode of chosenModes) {
+    if (!effectiveWeaponIds(mode, allowedWeapons).some(id => id !== "grenade")) {
+      throw new Error(`Choose at least one usable weapon for ${MODE_LABELS[mode]}.`);
+    }
+  }
   return {
     name: typeof input.name === "string" && input.name.trim()
       ? input.name.trim().slice(0, 40)
       : "Soldat Room",
     visibility: input.visibility === "private" ? "private" : "public",
     modePolicy,
-    modes: modePolicy === "fixed" ? [modes[0] ?? "deathmatch"] : (modes.length ? modes : [...GAME_MODES]),
+    modes: chosenModes,
     mapPolicy,
     maps: mapPolicy === "fixed" ? [maps[0] ?? availableMaps[0]].filter(Boolean) : (maps.length ? maps : [...availableMaps]),
     scoreLimit: boundedInteger(input.scoreLimit, 1, 500, 30),
     timeLimitMinutes: boundedInteger(input.timeLimitMinutes, 1, 60, 10),
     maxPlayers,
-    botCount: boundedInteger(input.botCount, 0, maxPlayers, 0),
+    botCount: boundedInteger(input.maxBots ?? input.botCount, 0, maxPlayers, 0),
+    ...(allowedWeapons ? { allowedWeapons } : {}),
     kitsEnabled: input.kitsEnabled !== false,
   };
 }

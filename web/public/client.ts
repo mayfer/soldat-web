@@ -1,3 +1,6 @@
+import { effectiveWeaponIds, modeWeaponIds, selectableWeapon, ROOM_WEAPON_IDS, weaponShortcut, weaponShortcutSlot } from "../src/shared/weaponRules";
+import { createLeaderboard } from "./leaderboard";
+import { privatePlayerName } from "../src/shared/playerIdentity";
 import {
   averageVertexColor,
   rgba,
@@ -153,7 +156,6 @@ import {
   emptyWeaponWheelGesture,
   reconcilePendingWeaponSwitch,
   updateWeaponWheelGesture,
-  weaponSlotFromKey,
   type PendingWeaponSwitch,
 } from "../src/shared/weaponInput";
 import {
@@ -256,8 +258,6 @@ const fpsLabelElement = document.querySelector<HTMLElement>("#fps");
 const frameMsLabelElement = document.querySelector<HTMLElement>("#frameMs");
 const lobbyElement = document.querySelector<HTMLElement>("#lobby");
 const activeRoomsElement = document.querySelector<HTMLElement>("#activeRooms");
-const emptyRoomsElement = document.querySelector<HTMLElement>("#emptyRooms");
-const privateRoomsElement = document.querySelector<HTMLElement>("#privateRooms");
 const refreshRoomsElement = document.querySelector<HTMLButtonElement>("#refreshRooms");
 const createRoomFormElement = document.querySelector<HTMLFormElement>("#createRoomForm");
 const roomNameElement = document.querySelector<HTMLInputElement>("#roomName");
@@ -288,7 +288,7 @@ if (
   !playersLabelElement ||
   !fpsLabelElement ||
   !frameMsLabelElement
-  || !lobbyElement || !activeRoomsElement || !emptyRoomsElement || !privateRoomsElement
+  || !lobbyElement || !activeRoomsElement
   || !refreshRoomsElement || !createRoomFormElement || !roomNameElement
   || !roomVisibilityElement || !roomModeElement || !shuffleModesElement
   || !roomMapElement || !rotateMapsElement || !roomKitsEnabledElement || !roomScoreLimitElement
@@ -311,8 +311,6 @@ const fpsLabel = fpsLabelElement;
 const frameMsLabel = frameMsLabelElement;
 const lobby = lobbyElement;
 const activeRooms = activeRoomsElement;
-const emptyRooms = emptyRoomsElement;
-const privateRooms = privateRoomsElement;
 const refreshRooms = refreshRoomsElement;
 const createRoomForm = createRoomFormElement;
 const roomName = roomNameElement;
@@ -386,8 +384,8 @@ let localPredicted: SimPlayer | undefined;
 let audio: AudioManager;
 let weapons: WeaponDefinition[] = [];
 let selectedWeaponIndex = input.weaponIndex;
-let selectedMap = new URLSearchParams(location.search).get("map") ?? "";
-let playerName = localStorage.getItem("soldat-web-name") ?? `Player ${Math.floor(Math.random() * 900) + 100}`;
+let selectedMap = ""; // Set only from server room/map responses.
+let playerName = "";
 let canvasWidth = 0;
 let canvasHeight = 0;
 let lastFrameAt = 0;
@@ -402,10 +400,13 @@ let serverClockOffsetMs = 0;
 let latestSnapshotTick = -1;
 let configPanelOpen = false;
 let selectedRoomId = "general";
-let selectedRoomToken: string | undefined;
+let selectedRoomVisibility: "public" | "private" = "public";
+let signedInUser: { username: string; provider: "x" | "bypass" } | null = null;
 let transportConfig: WebTransportConfigResponse = { enabled: false };
 let availableMaps: string[] = [];
 let roundState: RoundState | undefined;
+let roomAllowedWeapons: readonly string[] = ROOM_WEAPON_IDS;
+let weaponHudSignature = "";
 let pendingInputs: InputState[] = [];
 let localVisualCorrection: VisualCorrection = { x: 0, y: 0 };
 let lastLocalPredictionAt = 0;
@@ -426,7 +427,58 @@ let lastKillPresentationFrameAt = 0;
 
 nameInput.value = playerName;
 
+let xSignInConfigured = false;
+
 async function boot(): Promise<void> {
+  const login = document.querySelector<HTMLElement>("#login")!;
+  const loginStatus = document.querySelector<HTMLElement>("#loginStatus")!;
+  const xLogin = document.querySelector<HTMLAnchorElement>("#xLogin")!;
+  const auth = await fetchJson<{ user: { username: string; provider: "x" | "bypass" } | null; xConfigured: boolean }>("/api/auth/session");
+  signedInUser = auth.user;
+  xSignInConfigured = auth.xConfigured;
+  const roomId = /^\/room\/([a-z0-9-]+)\/?$/.exec(location.pathname)?.[1] ?? new URLSearchParams(location.search).get("room");
+  const creatingRoom = /^\/room\/?$/.test(location.pathname);
+  let invitedRoom: RoomSummary | undefined;
+  let entryError = "";
+  let signInRoomId: string | undefined;
+  const authError = new URLSearchParams(location.search).get("authError");
+  if (roomId) {
+    try { invitedRoom = (await fetchJson<{ room: RoomSummary }>(`/api/rooms/${encodeURIComponent(roomId)}`)).room; }
+    catch {
+      entryError = "That room no longer exists. Choose another room or create your own.";
+    }
+  }
+  if (invitedRoom?.visibility === "public" && invitedRoom.humanPlayerCount >= invitedRoom.maxPlayers) {
+    entryError = "That room is full. Choose another room or try again later.";
+    invitedRoom = undefined;
+  }
+  if (invitedRoom?.visibility === "private") {
+    login.hidden = true;
+    playerName = await choosePrivateName(invitedRoom);
+  } else if (auth.user?.provider !== "x") {
+
+    xLogin.hidden = !auth.xConfigured;
+    xLogin.href = `/auth/x?returnTo=${encodeURIComponent(roomId ? `/room/${roomId}` : location.pathname)}`;
+    const errors: Record<string, string> = {
+      denied: "X sign-in was cancelled. You can try again.",
+      invalid: "Your sign-in expired or could not be verified. Please try again.",
+      failed: "Could not sign in with X. Please try again.",
+      unavailable: "X sign-in is not configured on this server yet.",
+    };
+    document.querySelector<HTMLElement>("#signInStatus")!.textContent = !auth.xConfigured ? errors.unavailable : authError ? (errors[authError] ?? errors.failed) : "";
+    signInRoomId = invitedRoom?.id;
+    // An anonymous visitor can browse the lobby while sign-in preserves the room URL.
+    invitedRoom = undefined;
+  }
+  if (invitedRoom?.visibility !== "private") playerName = auth.user?.provider === "x" ? `@${auth.user.username}` : "";
+  nameInput.value = playerName;
+  document.querySelector<HTMLElement>("#signedInAs")!.textContent = auth.user?.provider === "x" ? `@${auth.user.username}` : "";
+  document.querySelector<HTMLElement>("#signOutForm")!.hidden = auth.user?.provider !== "x";
+  if (entryError) loginStatus.textContent = entryError;
+  login.hidden = !entryError;
+  lobby.hidden = Boolean(invitedRoom);
+  if (creatingRoom || auth.user?.provider !== "x") roomVisibility.value = "private";
+  updateVisibilityHelp();
   const [mapList, weaponList, loadedTransportConfig] = await Promise.all([
     fetchJson<MapListResponse>("/api/maps"),
     fetchJson<WeaponListResponse>("/api/weapons"),
@@ -457,88 +509,204 @@ async function boot(): Promise<void> {
     option.textContent = `${weapon.index + 1}. ${weapon.name}`;
     weaponSelect.append(option);
   }
+  const choices = document.querySelector<HTMLElement>("#allowedWeaponChoices")!;
+  for (const weapon of weapons.filter(weapon => (ROOM_WEAPON_IDS as readonly string[]).includes(weapon.id))) {
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.id = `room-weapon-${weapon.id}`;
+    checkbox.value = weapon.id;
+    checkbox.checked = true;
+    const name = document.createElement("span"); name.textContent = weapon.name;
+    label.append(checkbox, name); choices.append(label);
+  }
+  updateAllowedWeaponChoices(false);
   weaponSelect.value = String(selectedWeaponIndex);
   mapSelect.value = selectedMap;
-  const [, animations] = await Promise.all([
-    preloadRenderAssets(),
-    loadGostekAnimations(),
-  ]);
+  if (creatingRoom) {
+    try {
+      const draft = JSON.parse(sessionStorage.getItem("soldat-room-draft") ?? "null");
+      if (draft) for (const field of createRoomForm.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input,select")) {
+        const value = draft[field.id];
+        if (field instanceof HTMLInputElement && field.type === "checkbox") { if (typeof value === "boolean") field.checked = value; }
+        else if (typeof value === "string") field.value = value;
+      }
+    } catch { /* An unavailable or old draft does not prevent room creation. */ }
+    updateVisibilityHelp();
+    updateAllowedWeaponChoices(false);
+  }
+  bindEvents();
+  if (!invitedRoom) {
+    await refreshLobby();
+    if (creatingRoom) document.querySelector<HTMLDialogElement>("#createRoomDialog")!.showModal();
+    else if (signInRoomId || (authError && auth.user?.provider !== "x")) showSignIn(signInRoomId);
+    setInterval(() => { if (!document.hidden && !lobby.hidden) void refreshLobby(); }, 15_000);
+    return;
+  }
+  document.querySelector<HTMLElement>("#gameLoading")!.hidden = false;
+  const [, animations] = await Promise.all([preloadRenderAssets(), loadGostekAnimations()]);
   gostekAnimations = animations;
   audio.preload(PRELOADED_SOUND_FILES);
-  bindEvents();
   resizeCanvas();
   requestAnimationFrame(draw);
   setInterval(sendInput, 1000 / 60);
-  await refreshLobby();
-  const invite = new URLSearchParams(location.search);
-  const inviteRoom = invite.get("room");
-  const inviteToken = invite.get("key");
-  if (inviteRoom && inviteToken) {
-    rememberPrivateRoom(inviteRoom, inviteToken);
-    const response = await fetchJson<RoomListResponse>("/api/rooms/remembered", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ rooms: [{ id: inviteRoom, token: inviteToken }] }),
-    }).catch(() => ({ rooms: [] }));
-    if (response.rooms[0]) await joinRoom(response.rooms[0], inviteToken);
-  } else if (inviteRoom) {
-    const response = await fetchJson<RoomListResponse>("/api/rooms").catch(() => ({ rooms: [] }));
-    const invited = response.rooms.find((room) => room.id === inviteRoom);
-    if (invited) await joinRoom(invited);
-  }
+  await joinRoom(invitedRoom);
+}
+
+function showSignIn(roomId?: string): void {
+  const link = document.querySelector<HTMLAnchorElement>("#xLogin")!;
+  link.href = `/auth/x?returnTo=${encodeURIComponent(roomId ? `/room/${roomId}` : "/")}`;
+  link.hidden = !xSignInConfigured;
+  const dialog = document.querySelector<HTMLDialogElement>("#signInDialog")!;
+  if (!dialog.open) dialog.showModal();
+}
+
+function choosePrivateName(room: RoomSummary): Promise<string> {
+  const panel = document.querySelector<HTMLElement>("#privateEntry")!;
+  const form = document.querySelector<HTMLFormElement>("#privateNameForm")!;
+  const field = document.querySelector<HTMLInputElement>("#privateName")!;
+  const error = document.querySelector<HTMLElement>("#privateNameError")!;
+  document.querySelector<HTMLElement>("#privateRoomTitle")!.textContent = room.name;
+  document.querySelector<HTMLElement>("#privateRoomDetails")!.textContent = `${room.modeLabel} · ${room.map.replace(/\.pms$/i, "")} · ${room.humanPlayerCount}/${room.maxPlayers} players`;
+  const link = document.querySelector<HTMLInputElement>("#privateShareLink")!;
+  link.value = `${location.origin}/room/${room.id}`;
+  document.querySelector<HTMLButtonElement>("#copyPrivateLink")!.onclick = () => void copyRoomLink(link);
+  field.value = sessionStorage.getItem(`soldat-room-name:${room.id}`) ?? signedInUser?.username ?? "";
+  lobby.hidden = true;
+  panel.hidden = false;
+  field.focus();
+  return new Promise((resolve) => {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const name = privatePlayerName(field.value);
+      if (!name) { error.textContent = "Choose 1–22 characters, without @."; return; }
+      const submit = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      submit.disabled = true;
+      try {
+        // Validate room availability before hiding the entry form. The game
+        // obtains a fresh single-use ticket when each transport connects.
+        await fetchJson("/api/auth/ticket", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ roomId: room.id, name }) });
+        sessionStorage.setItem(`soldat-room-name:${room.id}`, name);
+        submit.textContent = "Joining…";
+        resolve(name);
+      } catch (reason) {
+        error.textContent = reason instanceof Error ? reason.message : "Could not join room.";
+        submit.disabled = false;
+      }
+    });
+  });
+}
+
+function updateVisibilityHelp(): void {
+  document.querySelector<HTMLElement>("#visibilityHelp")!.textContent = roomVisibility.value === "private"
+    ? "Unlisted. Anyone with the link can choose a name and join."
+    : "Listed publicly. Players must sign in with X and use their @username.";
+  document.querySelector<HTMLAnchorElement>("#publicRoomLogin")!.hidden = roomVisibility.value !== "public" || signedInUser?.provider === "x";
+  document.querySelector<HTMLElement>("#publicRoomPrivacy")!.hidden = roomVisibility.value !== "public" || signedInUser?.provider === "x";
+}
+
+async function copyRoomLink(field: HTMLInputElement): Promise<void> {
+  try { await navigator.clipboard.writeText(field.value); }
+  catch { field.focus(); field.select(); }
+}
+
+const ROOM_PAGE_SIZE = 8;
+let lobbyRooms: RoomSummary[] = [];
+let roomPage = 1;
+let roomFilter = "all";
+let roomsPending = false;
+
+function renderLobbyRooms(): void {
+  const filtered = lobbyRooms.filter(room => roomFilter === "private" ? room.visibility === "private" : roomFilter === "active" ? room.humanPlayerCount > 0 : true);
+  const pages = Math.max(1, Math.ceil(filtered.length / ROOM_PAGE_SIZE));
+  roomPage = Math.min(Math.max(1, roomPage), pages);
+  renderRoomList(activeRooms, filtered.slice((roomPage - 1) * ROOM_PAGE_SIZE, roomPage * ROOM_PAGE_SIZE));
+  document.querySelector<HTMLElement>("#roomPage")!.textContent = `${filtered.length} ${filtered.length === 1 ? "room" : "rooms"} · Page ${roomPage} / ${pages}`;
+  document.querySelector<HTMLButtonElement>("#roomsPrevious")!.disabled = roomPage <= 1;
+  document.querySelector<HTMLButtonElement>("#roomsNext")!.disabled = roomPage >= pages;
+}
+
+function bindRoomPagination(): void {
+  document.querySelector<HTMLButtonElement>("#roomsPrevious")!.addEventListener("click", () => { roomPage--; renderLobbyRooms(); });
+  document.querySelector<HTMLButtonElement>("#roomsNext")!.addEventListener("click", () => { roomPage++; renderLobbyRooms(); });
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-room-filter]")) button.addEventListener("click", () => {
+    roomFilter = button.dataset.roomFilter!;
+    roomPage = 1;
+    for (const other of document.querySelectorAll<HTMLButtonElement>("[data-room-filter]")) other.setAttribute("aria-pressed", String(other === button));
+    renderLobbyRooms();
+  });
 }
 
 async function refreshLobby(): Promise<void> {
-  lobbyError.textContent = "";
+  if (roomsPending) return;
+  roomsPending = true;
+  refreshRooms.disabled = true;
+  const status = document.querySelector<HTMLElement>("#roomBrowserStatus")!;
   try {
     const remembered = rememberedRoomCredentials();
     const [publicResponse, privateResponse] = await Promise.all([
       fetchJson<RoomListResponse>("/api/rooms"),
       fetchJson<RoomListResponse>("/api/rooms/remembered", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ rooms: remembered }),
-      }),
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rooms: remembered }),
+      }).catch(() => ({ rooms: [] as RoomSummary[] })),
     ]);
-    renderRoomList(activeRooms, publicResponse.rooms.filter((room) => !room.empty || room.permanent), remembered);
-    renderRoomList(emptyRooms, publicResponse.rooms.filter((room) => room.empty && !room.permanent), remembered);
-    renderRoomList(privateRooms, privateResponse.rooms, remembered);
+    lobbyRooms = [...publicResponse.rooms, ...privateResponse.rooms].sort((a, b) => b.humanPlayerCount - a.humanPlayerCount || Number(b.permanent) - Number(a.permanent) || a.name.localeCompare(b.name));
+    renderLobbyRooms();
+    const online = publicResponse.rooms.reduce((count, room) => count + room.humanPlayerCount, 0);
+    document.querySelector<HTMLElement>("#serverPopulation")!.textContent = `${online} ${online === 1 ? "player" : "players"} online · ${publicResponse.rooms.length} public ${publicResponse.rooms.length === 1 ? "room" : "rooms"}`;
+    status.textContent = "";
   } catch (error) {
-    lobbyError.textContent = error instanceof Error ? error.message : "Could not load rooms";
-  }
+    status.textContent = "Could not refresh rooms. Hit ↻ to retry.";
+    document.querySelector<HTMLElement>("#serverPopulation")!.textContent = "Server unavailable";
+    if (!lobbyRooms.length) renderLobbyRooms();
+  } finally { roomsPending = false; refreshRooms.disabled = false; }
 }
 
-function renderRoomList(container: HTMLElement, rooms: RoomSummary[], remembered: RememberedRoomCredential[]): void {
+function renderRoomList(container: HTMLElement, rooms: RoomSummary[]): void {
   container.replaceChildren();
   if (rooms.length === 0) {
     const empty = document.createElement("div");
     empty.className = "room-empty";
-    empty.textContent = "No rooms here right now.";
+    const heading = document.createElement("strong");
+    heading.textContent = roomFilter === "active" ? "No rooms with players." : roomFilter === "private" ? "No private rooms yet." : "No rooms available.";
+    const hint = document.createElement("span");
+    hint.textContent = roomFilter === "active" ? "Choose All rooms to start a match." : "Create your own room.";
+    empty.append(heading, hint);
     container.append(empty);
     return;
   }
   for (const room of rooms) {
-    const row = document.createElement("article");
-    row.className = "room-row";
-    const details = document.createElement("div");
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "room-card";
+    card.disabled = room.humanPlayerCount >= room.maxPlayers;
     const title = document.createElement("strong");
     title.textContent = room.name;
     const subtitle = document.createElement("small");
+    subtitle.className = "room-map";
     subtitle.textContent = `${room.modeLabel} · ${room.map.replace(/\.pms$/i, "")}${room.visibility === "private" ? " · Private" : ""}`;
-    details.append(title, subtitle);
     const count = document.createElement("span");
     count.className = "room-count";
-    count.textContent = `${room.playerCount}/${room.maxPlayers}${room.botPlayerCount ? ` · ${room.botPlayerCount} bot${room.botPlayerCount === 1 ? "" : "s"}` : ""}`;
-    const join = document.createElement("button");
-    join.type = "button";
-    join.textContent = room.humanPlayerCount >= room.maxPlayers ? "Full" : "Join";
-    join.disabled = room.humanPlayerCount >= room.maxPlayers;
-    join.addEventListener("click", () => {
-      const token = remembered.find((credential) => credential.id === room.id)?.token;
-      void joinRoom(room, token);
+    count.textContent = `${room.humanPlayerCount} / ${room.maxPlayers} players`;
+    if (room.botPlayerCount) {
+      const bots = document.createElement("small");
+      bots.textContent = `+ ${room.botPlayerCount} ${room.botPlayerCount === 1 ? "bot" : "bots"}`;
+      count.append(bots);
+    }
+    const action = document.createElement("span");
+    action.className = "room-join";
+    action.setAttribute("aria-hidden", "true");
+    action.textContent = card.disabled ? "Full" : "Join →";
+    card.addEventListener("click", () => {
+      if (room.visibility === "public" && signedInUser?.provider !== "x") {
+        showSignIn(room.id);
+        return;
+      }
+      location.assign(`/room/${room.id}`);
     });
-    row.append(details, count, join);
-    container.append(row);
+    card.setAttribute("aria-label", `${card.disabled ? "Full" : "Join"} ${room.name}`);
+    card.append(title, subtitle, count, action);
+    container.append(card);
   }
 }
 
@@ -558,48 +726,50 @@ async function createAndJoinRoom(): Promise<void> {
         scoreLimit: Number(roomScoreLimit.value),
         timeLimitMinutes: Number(roomTimeLimit.value),
         maxPlayers: Number(roomMaxPlayers.value),
-        botCount: Number(roomBotCount.value),
+        maxBots: Number(roomBotCount.value),
+        allowedWeapons: [...document.querySelectorAll<HTMLInputElement>("#allowedWeaponChoices input:checked:not(:disabled)")].map(checkbox => checkbox.value),
         kitsEnabled: roomKitsEnabled.checked,
       }),
     });
-    if (response.token) rememberPrivateRoom(response.room.id, response.token);
-    await joinRoom(response.room, response.token);
+    if (response.room.visibility === "private") rememberPrivateRoom(response.room.id);
+    sessionStorage.removeItem("soldat-room-draft");
+    location.assign(response.url);
   } catch (error) {
     lobbyError.textContent = error instanceof Error ? error.message : "Could not create room";
   }
 }
 
-async function joinRoom(room: RoomSummary, token?: string): Promise<void> {
+async function joinRoom(room: RoomSummary): Promise<void> {
   lobbyError.textContent = "Joining…";
   selectedRoomId = room.id;
-  selectedRoomToken = token;
-  if (token) rememberPrivateRoom(room.id, token);
-  const params = new URLSearchParams(location.search);
-  params.set("room", room.id);
-  if (token) params.set("key", token); else params.delete("key");
-  history.replaceState(null, "", `${location.pathname}?${params.toString()}`);
+  selectedRoomVisibility = room.visibility;
+  if (room.visibility === "private") rememberPrivateRoom(room.id);
+  history.replaceState(null, "", `/room/${room.id}`);
+  const shareLink = document.querySelector<HTMLInputElement>("#roomShareLink")!;
+  shareLink.value = `${location.origin}/room/${room.id}`;
   selectedMap = room.map;
   mapSelect.value = selectedMap;
   await loadMap(selectedMap);
+  document.querySelector<HTMLElement>("#privateEntry")!.hidden = true;
   lobby.hidden = true;
   connect(transportConfig);
 }
 
 function rememberedRoomCredentials(): RememberedRoomCredential[] {
   try {
-    const value = JSON.parse(localStorage.getItem("soldat-private-rooms-v1") ?? "[]");
+    const value = JSON.parse(localStorage.getItem("soldat-private-rooms-v2") ?? "[]");
     return Array.isArray(value)
-      ? value.filter((item): item is RememberedRoomCredential => typeof item?.id === "string" && typeof item?.token === "string").slice(0, 50)
+      ? value.filter((item): item is RememberedRoomCredential => typeof item?.id === "string").slice(0, 50)
       : [];
   } catch {
     return [];
   }
 }
 
-function rememberPrivateRoom(id: string, token: string): void {
+function rememberPrivateRoom(id: string): void {
   const rooms = rememberedRoomCredentials().filter((room) => room.id !== id);
-  rooms.unshift({ id, token });
-  localStorage.setItem("soldat-private-rooms-v1", JSON.stringify(rooms.slice(0, 50)));
+  rooms.unshift({ id });
+  localStorage.setItem("soldat-private-rooms-v2", JSON.stringify(rooms.slice(0, 50)));
 }
 
 function connect(transportConfig: WebTransportConfigResponse): void {
@@ -608,14 +778,15 @@ function connect(transportConfig: WebTransportConfigResponse): void {
     handleServerMessage,
     (status) => {
       transportLabel.textContent = status;
+      document.querySelector<HTMLElement>("#gameLoadingStatus")!.textContent = `Connection: ${status}`;
     },
-    () => {
+    (authTicket) => {
       net?.send({
         type: "hello",
+        authTicket,
         protocol: PROTOCOL_VERSION,
         name: playerName,
         roomId: selectedRoomId,
-        ...(selectedRoomToken ? { roomToken: selectedRoomToken } : {}),
       });
     },
   );
@@ -629,9 +800,6 @@ async function loadMap(mapName: string): Promise<void> {
   mapEdges = computeMapEdges(map);
   invalidateStaticMapLayers();
   selectedMap = mapName;
-  const params = new URLSearchParams(location.search);
-  params.set("map", selectedMap);
-  history.replaceState(null, "", `${location.pathname}?${params.toString()}`);
   camera.x = (map.bounds.minX + map.bounds.maxX) / 2;
   camera.y = (map.bounds.minY + map.bounds.maxY) / 2;
   updateCameraProjection();
@@ -641,6 +809,12 @@ function bindEvents(): void {
   window.addEventListener("resize", resizeCanvas);
   window.addEventListener("keydown", (event) => {
     audio.unlock();
+    if (!lobby.hidden || leaderboard.open) return;
+    if (event.code === "Tab" && localId && !configPanelOpen && (!isFormControl(event.target) || leaderboard.matchOpen)) {
+      event.preventDefault();
+      leaderboard.showMatch(true);
+      return;
+    }
     if (event.code === "Escape") {
       if (!event.repeat) {
         setConfigPanelOpen(!configPanelOpen);
@@ -648,13 +822,14 @@ function bindEvents(): void {
       event.preventDefault();
       return;
     }
-    if (configPanelOpen || isFormControl(event.target)) {
+    if (configPanelOpen || leaderboard.matchOpen || isFormControl(event.target)) {
       return;
     }
     keys.add(event.code);
-    const weaponSlot = weaponSlotFromKey(event.code);
+    const weaponSlot = !event.ctrlKey && !event.metaKey ? weaponShortcutSlot(event.code, event.altKey) : undefined;
     if (weaponSlot !== undefined && !event.repeat) {
-      selectOwnedWeaponSlot(weaponSlot);
+      const weapon = currentWeaponChoices()[weaponSlot];
+      if (weapon) selectWeaponFromMenu(weapon.index);
       event.preventDefault();
     }
     if (event.code === "KeyQ" && !event.repeat) {
@@ -665,7 +840,12 @@ function bindEvents(): void {
       event.preventDefault();
     }
   });
-  window.addEventListener("keyup", (event) => keys.delete(event.code));
+  window.addEventListener("keyup", (event) => {
+    keys.delete(event.code);
+    if (event.code === "Tab" && leaderboard.matchOpen) { leaderboard.showMatch(false); event.preventDefault(); }
+  });
+  window.addEventListener("blur", () => { clearGameControls(); leaderboard.showMatch(false); });
+  window.addEventListener("mouseup", () => { mouse.down = false; mouse.rightDown = false; });
   window.addEventListener("pointerdown", () => audio.unlock());
   configClose.addEventListener("click", () => setConfigPanelOpen(false));
   canvas.addEventListener("mousemove", (event) => {
@@ -675,6 +855,8 @@ function bindEvents(): void {
     updateMouseWorld();
   });
   canvas.addEventListener("mousedown", (event) => {
+    if (configPanelOpen || leaderboard.open || leaderboard.matchOpen) return;
+    canvas.focus();
     if (event.button === 0) {
       mouse.down = true;
     }
@@ -692,7 +874,7 @@ function bindEvents(): void {
   });
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
   canvas.addEventListener("wheel", (event) => {
-    if (weapons.length === 0) {
+    if (weapons.length === 0 || configPanelOpen || leaderboard.open || leaderboard.matchOpen) {
       return;
     }
     const result = updateWeaponWheelGesture(
@@ -715,12 +897,6 @@ function bindEvents(): void {
     event.preventDefault();
   });
   mapSelect.disabled = true;
-  nameInput.addEventListener("change", () => {
-    playerName = nameInput.value.trim() || playerName;
-    nameInput.value = playerName;
-    localStorage.setItem("soldat-web-name", playerName);
-    net?.send({ type: "hello", protocol: PROTOCOL_VERSION, name: playerName, roomId: selectedRoomId, ...(selectedRoomToken ? { roomToken: selectedRoomToken } : {}) });
-  });
   weaponSelect.addEventListener("change", () => {
     selectWeaponFromMenu(Number(weaponSelect.value));
   });
@@ -728,16 +904,49 @@ function bindEvents(): void {
     net?.send({ type: "team", team: Number(teamSelect.value) as 0 | 1 | 2 | 3 | 4 });
   });
   refreshRooms.addEventListener("click", () => void refreshLobby());
+  bindRoomPagination();
+  const signInDialog = document.querySelector<HTMLDialogElement>("#signInDialog")!;
+  document.querySelector<HTMLButtonElement>("#closeSignIn")!.addEventListener("click", () => signInDialog.close());
+  signInDialog.addEventListener("keydown", event => { if (event.key === "Escape") event.stopPropagation(); });
+  signInDialog.addEventListener("close", () => {
+    document.querySelector<HTMLElement>("#signInStatus")!.textContent = xSignInConfigured ? "" : "X sign-in is not configured on this server yet.";
+    if (/^\/room\/[a-z0-9-]+\/?$/.test(location.pathname) || location.search) history.replaceState(null, "", "/");
+  });
+  document.querySelector<HTMLButtonElement>("#signInPrivateRoom")!.addEventListener("click", () => {
+    signInDialog.close();
+    roomVisibility.value = "private";
+    updateVisibilityHelp();
+    document.querySelector<HTMLDialogElement>("#createRoomDialog")!.showModal();
+  });
+  const createDialog = document.querySelector<HTMLDialogElement>("#createRoomDialog")!;
+  document.querySelector<HTMLButtonElement>("#openCreateRoom")!.addEventListener("click", () => createDialog.showModal());
+  document.querySelector<HTMLButtonElement>("#closeCreateRoom")!.addEventListener("click", () => createDialog.close());
+  createDialog.addEventListener("keydown", (event) => { if (event.key === "Escape") event.stopPropagation(); });
+  createDialog.addEventListener("close", () => {
+    if (/^\/room\/?$/.test(location.pathname)) history.replaceState(null, "", "/");
+    document.querySelector<HTMLButtonElement>("#openCreateRoom")!.focus();
+  });
   createRoomForm.addEventListener("submit", (event) => {
     event.preventDefault();
     void createAndJoinRoom();
   });
-  leaveRoom.addEventListener("click", () => location.assign(location.pathname));
+  leaveRoom.addEventListener("click", () => location.assign("/"));
+  roomVisibility.addEventListener("change", updateVisibilityHelp);
+  document.querySelector<HTMLAnchorElement>("#publicRoomLogin")!.addEventListener("click", () => {
+    const draft: Record<string, string | boolean> = {};
+    for (const field of createRoomForm.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input,select")) {
+      draft[field.id] = field instanceof HTMLInputElement && field.type === "checkbox" ? field.checked : field.value;
+    }
+    sessionStorage.setItem("soldat-room-draft", JSON.stringify(draft));
+  });
+  document.querySelector<HTMLButtonElement>("#copyRoomLink")!.addEventListener("click", () => void copyRoomLink(document.querySelector<HTMLInputElement>("#roomShareLink")!));
+  shuffleModes.addEventListener("change", () => updateAllowedWeaponChoices(true));
   roomMode.addEventListener("change", () => {
     const mode = roomMode.value as GameMode;
     const compatible = availableMaps.find((candidate) => inferredMapModes(candidate).includes(mode));
     if (compatible) roomMap.value = compatible;
     roomScoreLimit.value = String(defaultScoreLimit(mode));
+    updateAllowedWeaponChoices(true);
   });
 }
 
@@ -824,7 +1033,14 @@ function sendInput(): void {
   }
 }
 
+function clearGameControls(): void {
+  keys.clear();
+  mouse.down = false;
+  mouse.rightDown = false;
+}
+
 function updateInputFromControls(): void {
+  if (configPanelOpen || leaderboard.open || leaderboard.matchOpen) clearGameControls();
   input.left = keys.has("KeyA") || keys.has("ArrowLeft");
   input.right = keys.has("KeyD") || keys.has("ArrowRight");
   input.up = keys.has("KeyW") || keys.has("ArrowUp");
@@ -833,7 +1049,7 @@ function updateInputFromControls(): void {
   input.prone = keys.has("KeyX");
   input.jet = keys.has("ShiftLeft") || keys.has("ShiftRight") || mouse.rightDown;
   input.fire = mouse.down;
-  input.grenade = keys.has("KeyE");
+  input.grenade = keys.has("KeyE") && effectiveWeaponIds(roundState?.mode ?? "deathmatch", roomAllowedWeapons).includes("grenade");
   input.reload = keys.has("KeyR");
   input.throwWeapon = keys.has("KeyF");
   input.weaponIndex = selectedWeaponIndex;
@@ -903,6 +1119,8 @@ function handleServerMessage(message: ServerMessage): void {
   switch (message.type) {
     case "welcome":
       localId = message.id;
+      roomAllowedWeapons = message.allowedWeapons ?? ROOM_WEAPON_IDS;
+      weaponHudSignature = "";
       resetKillPresentation();
       input.fireId = 0;
       input.throwId = 0;
@@ -954,6 +1172,10 @@ function handleServerMessage(message: ServerMessage): void {
       snapshots.projectiles = message.projectiles;
       snapshots.pickups = message.pickups;
       roundState = message.round;
+      document.querySelector<HTMLElement>("#gameLoading")!.hidden = true;
+      leaderboard.setPlaying(true);
+      document.querySelector<HTMLElement>("#weaponHud")!.hidden = false;
+      leaderboard.updateMatch(message.players, message.round, localId ?? "", selectedMap);
       const localTeam = message.players.find((player) => player.id === localId)?.team ?? 0;
       teamSelect.value = String(localTeam);
       const fourTeams = message.round.mode === "teammatch";
@@ -1513,7 +1735,7 @@ function drawDefaultInterface(player: SnapshotPlayer | undefined): void {
   if (player.health <= 0) {
     drawRespawnStatus(player, layout);
   }
-  if (player.health > 0 && !configPanelOpen) {
+  if (player.health > 0 && !configPanelOpen && !leaderboard.open && !leaderboard.matchOpen) {
     drawDefaultInterfaceCursor();
   }
   context.restore();
@@ -3486,6 +3708,42 @@ function snapshotFromLocalPlayer(
   };
 }
 
+function updateAllowedWeaponChoices(reset: boolean): void {
+  const preset = shuffleModes.checked ? undefined : modeWeaponIds(roomMode.value as GameMode);
+  for (const checkbox of document.querySelectorAll<HTMLInputElement>("#allowedWeaponChoices input")) {
+    const permitted = !preset || preset.includes(checkbox.value);
+    checkbox.disabled = !permitted;
+    if (reset) checkbox.checked = permitted;
+    checkbox.closest("label")!.classList.toggle("weapon-unavailable", !permitted);
+  }
+}
+
+function currentWeaponChoices(): WeaponDefinition[] {
+  const allowed = effectiveWeaponIds(roundState?.mode ?? "deathmatch", roomAllowedWeapons);
+  return weapons.filter(weapon => selectableWeapon(weapon) && allowed.includes(weapon.id));
+}
+
+function renderWeaponHud(): void {
+  const choices = currentWeaponChoices();
+  const signature = `${choices.map(weapon => weapon.id).join(",")}:${selectedWeaponIndex}`;
+  if (signature === weaponHudSignature) return;
+  weaponHudSignature = signature;
+  const list = document.querySelector<HTMLElement>("#weaponHudList")!;
+  list.replaceChildren();
+  for (const [slot, weapon] of choices.entries()) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(weapon.index === selectedWeaponIndex));
+    const key = document.createElement("kbd"); key.textContent = weaponShortcut(slot);
+    const name = document.createElement("span"); name.textContent = weapon.name;
+    button.append(key, name);
+    button.addEventListener("click", () => { selectWeaponFromMenu(weapon.index); canvas.focus(); });
+    list.append(button);
+  }
+  const grenades = effectiveWeaponIds(roundState?.mode ?? "deathmatch", roomAllowedWeapons).includes("grenade");
+  document.querySelector<HTMLElement>("#weaponHudHint")!.textContent = `${grenades ? "E · Grenade / " : ""}Q / wheel · primary / secondary`;
+}
+
 function selectWeapon(index: number): void {
   if (index < 0 || index >= weapons.length) {
     return;
@@ -3521,8 +3779,8 @@ function selectWeaponFromMenu(index: number): void {
     return;
   }
   const weapon = weapons[index];
-  const knifeOnly = roundState?.mode === "knifeDeathmatch";
-  if (knifeOnly || weapon.name === "Combat Knife") {
+  if (!currentWeaponChoices().some(choice => choice.index === index)) return;
+  if (weapon.name === "Combat Knife" || index === localPredicted.primaryWeaponIndex || index === localPredicted.secondaryWeaponIndex) {
     selectWeapon(index);
     return;
   }
@@ -3534,7 +3792,7 @@ function selectWeaponFromMenu(index: number): void {
   const knife = weapons.find((candidate) => candidate.name === "Combat Knife");
   localPredicted.primaryWeaponIndex = index;
   localPredicted.preferredPrimaryWeaponIndex = index;
-  if (knife) localPredicted.secondaryWeaponIndex = knife.index;
+  localPredicted.secondaryWeaponIndex = knife && currentWeaponChoices().some(choice => choice.index === knife.index) ? knife.index : weapons.find(weapon => weapon.name === "Punch")!.index;
   localPredicted.ammoByWeapon[index] = weapon.ammo;
   net?.send({ type: "loadout", primaryWeaponIndex: index });
   selectWeapon(index);
@@ -3547,26 +3805,12 @@ function switchOwnedWeapon(): void {
   selectWeapon(localPredicted.weaponIndex === primary ? secondary : primary);
 }
 
-function selectOwnedWeaponSlot(slot: 0 | 1): void {
-  if (!localPredicted) return;
-  selectWeapon(
-    slot === 0
-      ? localPredicted.primaryWeaponIndex ?? localPredicted.weaponIndex
-      : localPredicted.secondaryWeaponIndex ?? localPredicted.weaponIndex,
-  );
-}
-
 function updateOwnedWeaponUi(snapshot: SnapshotPlayer | undefined): void {
   if (!snapshot) return;
-  const owned = new Set([snapshot.primaryWeaponIndex, snapshot.secondaryWeaponIndex]);
-  const knifeOnly = roundState?.mode === "knifeDeathmatch";
+  const available = new Set(currentWeaponChoices().map(weapon => weapon.index));
   for (const [index, option] of [...weaponSelect.options].entries()) {
-    const unavailable = knifeOnly
-      ? !owned.has(index)
-      : weapons[index]?.name !== "Combat Knife" &&
-        !isLoadoutPrimaryWeapon(weapons[index]);
-    option.hidden = unavailable;
-    option.disabled = unavailable;
+    option.hidden = !available.has(index);
+    option.disabled = !available.has(index);
   }
   if (pendingThrowCommandSeq < 0 && !pendingWeaponSwitch) {
     selectedWeaponIndex = snapshot.weaponIndex;
@@ -3577,6 +3821,7 @@ function updateOwnedWeaponUi(snapshot: SnapshotPlayer | undefined): void {
     input.weaponIndex = pendingWeaponSwitch.weaponIndex;
     weaponSelect.value = String(pendingWeaponSwitch.weaponIndex);
   }
+  renderWeaponHud();
 }
 
 function drawGostek(player: SnapshotPlayer, direction: -1 | 1): void {
@@ -4360,7 +4605,8 @@ async function loadGostekAnimations(): Promise<GostekAnimationLibrary> {
       const path = `${GOSTEK_ANIMATION_ROOT}/${file}`;
       const response = await fetch(path);
       if (!response.ok) {
-        throw new Error(`${path} returned ${response.status}`);
+        const error = await response.json().catch(() => null);
+    throw new Error(error?.error ?? `${path} returned ${response.status}`);
       }
       return [animation, parsePoaAnimation(await response.text())] as const;
     }),
@@ -4586,7 +4832,8 @@ function triangleArea(a: Vec2, b: Vec2, c: Vec2): number {
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
   if (!response.ok) {
-    throw new Error(`${path} returned ${response.status}`);
+    const error = await response.json().catch(() => null);
+    throw new Error(error?.error ?? `${path} returned ${response.status}`);
   }
   return (await response.json()) as T;
 }
@@ -4881,12 +5128,13 @@ class NetClient {
   private reconnectTimer: number | undefined;
   private webTransportCooldownUntil = 0;
   private connectInProgress = false;
+  private accessRejected = false;
 
   constructor(
     private readonly transportConfig: WebTransportConfigResponse,
     private readonly onMessage: (message: ServerMessage) => void,
     private readonly onStatus: (status: string) => void,
-    private readonly onConnected: () => void,
+    private readonly onConnected: (authTicket: string) => void,
   ) {}
 
   async connect(): Promise<void> {
@@ -4900,6 +5148,13 @@ class NetClient {
     }
     try {
       this.onStatus("connecting");
+      const response = await fetch("/api/auth/ticket", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ roomId: selectedRoomId, ...(selectedRoomVisibility === "private" ? { name: playerName } : {}) }),
+      });
+      if ([401, 403, 404, 409].includes(response.status)) { this.accessRejected = true; location.reload(); return; }
+      if (!response.ok) throw new Error("Could not authorize game connection");
+      const { ticket } = await response.json() as { ticket: string };
       if (this.shouldTryWebTransport()) {
         try {
           await this.connectWebTransport();
@@ -4907,7 +5162,7 @@ class NetClient {
             throw new Error("WebTransport closed during setup");
           }
           this.onStatus("webtransport");
-          this.onConnected();
+          this.onConnected(ticket);
           return;
         } catch (error) {
           console.info("WebTransport unavailable, falling back to WebSocket", error);
@@ -4918,11 +5173,14 @@ class NetClient {
       try {
         await this.connectWebSocket();
         this.onStatus("websocket");
-        this.onConnected();
+        this.onConnected(ticket);
       } catch (error) {
         console.info("WebSocket unavailable", error);
         this.scheduleReconnect();
       }
+    } catch (error) {
+      console.info("Connection authorization failed", error);
+      this.scheduleReconnect();
     } finally {
       this.connectInProgress = false;
       if (!this.transport && !this.socket && this.reconnectTimer === undefined) {
@@ -5131,6 +5389,7 @@ class NetClient {
   }
 
   private scheduleReconnect(): void {
+    if (this.accessRejected) return;
     if (this.reconnectTimer !== undefined) {
       return;
     }
@@ -5170,5 +5429,14 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: s
   }
 }
 
+const leaderboard = createLeaderboard(clearGameControls);
 audio = new AudioManager();
-void boot();
+void boot().catch((error) => {
+  document.querySelector<HTMLElement>("#gameLoading")!.hidden = true;
+  const message = error instanceof Error ? error.message : "Could not load Soldat Web. Please reload.";
+  document.querySelector<HTMLElement>("#login")!.hidden = false;
+  document.querySelector<HTMLElement>("#privateEntry")!.hidden = true;
+  lobby.hidden = false;
+  document.querySelector<HTMLElement>("#loginStatus")!.textContent = message;
+  lobbyError.textContent = message;
+});

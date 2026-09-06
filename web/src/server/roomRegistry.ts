@@ -1,6 +1,7 @@
 import { PROTOCOL_VERSION, parseClientMessage, type ClientMessage } from "../shared/protocol";
 import {
   DEFAULT_ROOM_CONFIG,
+  inferredMapModes,
   sanitizeRoomConfig,
   type RoomConfig,
   type RoomSummary,
@@ -8,25 +9,40 @@ import {
 import { DEFAULT_MAP, listMaps } from "./maps";
 import { GameRoom, type RoomConnection } from "./room";
 
+import type { StatsStore } from "./stats";
+
 type RoutedConnection = { room: GameRoom; connection: RoomConnection };
 
 export class RoomRegistry {
   private readonly rooms = new Map<string, GameRoom>();
-  private readonly tokens = new Map<string, string>();
   private readonly pending = new Map<string, RoomConnection>();
   private readonly routed = new Map<string, RoutedConnection>();
   private availableMaps: string[] = [];
 
-  static async create(): Promise<RoomRegistry> {
-    const registry = new RoomRegistry();
+  constructor(private readonly stats?: StatsStore) {}
+
+  static async create(stats?: StatsStore): Promise<RoomRegistry> {
+    const registry = new RoomRegistry(stats);
     registry.availableMaps = await listMaps();
-    const generalConfig: RoomConfig = {
-      ...DEFAULT_ROOM_CONFIG,
-      maps: registry.availableMaps.length ? registry.availableMaps : [DEFAULT_MAP],
-    };
-    const room = await GameRoom.create({ id: "general", config: generalConfig, permanent: true });
-    room.start();
-    registry.rooms.set(room.id, room);
+    const maps = registry.availableMaps.length ? registry.availableMaps : [DEFAULT_MAP];
+    const presets: Array<{ id: string; name: string; mode?: RoomConfig['modes'][number] }> = [
+      { id: 'general', name: 'General Admission' },
+      { id: 'open-deathmatch', name: 'Open Deathmatch', mode: 'deathmatch' },
+      { id: 'capture-the-flag', name: 'Capture The Flag', mode: 'ctf' },
+      { id: 'knives-only', name: 'Knives Only', mode: 'knifeDeathmatch' },
+      { id: 'snipers-only', name: 'Snipers Only', mode: 'sniperDeathmatch' },
+    ];
+    for (const preset of presets) {
+      const rotation = preset.mode ? maps.filter(map => inferredMapModes(map).includes(preset.mode!)) : maps;
+      const config: RoomConfig = {
+        ...DEFAULT_ROOM_CONFIG, name: preset.name, botCount: 4,
+        ...(preset.mode ? { modePolicy: 'fixed', modes: [preset.mode] } : {}),
+        maps: rotation.length ? rotation : maps,
+      };
+      const room = await GameRoom.create({ id: preset.id, config, permanent: true, stats });
+      room.start();
+      registry.rooms.set(room.id, room);
+    }
     return registry;
   }
 
@@ -79,18 +95,17 @@ export class RoomRegistry {
     this.routeHello(id, message);
   }
 
-  async createRoom(value: unknown): Promise<{ room: RoomSummary; token?: string }> {
+  async createRoom(value: unknown): Promise<{ room: RoomSummary; url: string }> {
     const config = sanitizeRoomConfig(value, this.availableMaps);
     const id = uniqueRoomId(config.name, this.rooms);
-    const room = await GameRoom.create({ id, config });
+    const room = await GameRoom.create({ id, config, stats: config.visibility === "public" ? this.stats : undefined });
     room.start();
     this.rooms.set(id, room);
-    if (config.visibility === "private") {
-      const token = randomToken();
-      this.tokens.set(id, token);
-      return { room: room.summary(), token };
-    }
-    return { room: room.summary() };
+    return { room: room.summary(), url: `/room/${id}` };
+  }
+
+  roomSummary(id: string): RoomSummary | undefined {
+    return this.rooms.get(id)?.summary();
   }
 
   publicRooms(): RoomSummary[] {
@@ -99,11 +114,11 @@ export class RoomRegistry {
     );
   }
 
-  rememberedRooms(credentials: Array<{ id: string; token: string }>): RoomSummary[] {
+  rememberedRooms(credentials: Array<{ id: string }>): RoomSummary[] {
     const rooms: RoomSummary[] = [];
     for (const credential of credentials.slice(0, 50)) {
       const room = this.rooms.get(credential.id);
-      if (room?.config.visibility === "private" && this.tokens.get(room.id) === credential.token) {
+      if (room?.config.visibility === "private") {
         rooms.push(room.summary());
       }
     }
@@ -122,8 +137,8 @@ export class RoomRegistry {
       this.rejectPending(id, "That room no longer exists");
       return;
     }
-    if (room.config.visibility === "private" && this.tokens.get(room.id) !== message.roomToken) {
-      this.rejectPending(id, "Private room key is invalid");
+    if (connection.roomId !== room.id || (room.config.visibility === "public" && connection.identity?.provider !== "x")) {
+      this.rejectPending(id, "This connection is not authorized for that room");
       return;
     }
     if (message.protocol !== PROTOCOL_VERSION) {
@@ -156,12 +171,7 @@ export class RoomRegistry {
 
 function uniqueRoomId(name: string, rooms: Map<string, GameRoom>): string {
   const base = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "room";
-  let id = base;
-  let suffix = 2;
-  while (rooms.has(id)) id = `${base}-${suffix++}`;
+  let id: string;
+  do { id = `${base}-${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`; } while (rooms.has(id));
   return id;
-}
-
-function randomToken(): string {
-  return Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }

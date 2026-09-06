@@ -1,4 +1,8 @@
 import type { ServerWebSocket } from "bun";
+import { resolve } from "node:path";
+import { StatsStore } from "./stats";
+import { Auth } from "./auth";
+import { AuthenticatedEndpoint } from "./authenticatedEndpoint";
 import type {
   MapListResponse,
   MapResponse,
@@ -7,6 +11,7 @@ import type {
 } from "../shared/protocol";
 import { DEFAULT_WEAPON_INDEX } from "../shared/weapons";
 import { DEFAULT_MAP, listMaps, loadMap, normalizeMapName } from "./maps";
+import { RoomRoutes, canonicalRoomPath } from "./roomRoutes";
 import { RoomRegistry } from "./roomRegistry";
 import { bundleClient, serveAsset, servePublic } from "./static";
 import { maybeStartWebTransport } from "./webtransport";
@@ -24,8 +29,16 @@ if (Boolean(httpsCertFile) !== Boolean(httpsKeyFile)) {
 const tls = httpsCertFile && httpsKeyFile
   ? { cert: Bun.file(httpsCertFile), key: Bun.file(httpsKeyFile) }
   : undefined;
-const rooms = await RoomRegistry.create();
-const webTransportConfig: WebTransportConfigResponse = await maybeStartWebTransport(rooms, {
+const auth = new Auth({
+  clientId: Bun.env.X_CLIENT_ID,
+  clientSecret: Bun.env.X_CLIENT_SECRET,
+  publicUrl: Bun.env.AUTH_PUBLIC_URL,
+});
+const stats = new StatsStore(Bun.env.STATS_DB_PATH ?? resolve(import.meta.dir, "../../data/stats.sqlite"));
+const rooms = await RoomRegistry.create(stats);
+const endpoint = new AuthenticatedEndpoint(rooms, auth);
+const roomRoutes = new RoomRoutes(rooms, auth);
+const webTransportConfig: WebTransportConfigResponse = await maybeStartWebTransport(endpoint, {
   port: Number(Bun.env.WT_PORT ?? 4433),
   path: Bun.env.WT_PATH,
   certFile: Bun.env.WT_CERT_FILE,
@@ -42,6 +55,28 @@ const server = Bun.serve<SocketData>({
   tls,
   async fetch(request, server) {
     const url = new URL(request.url);
+    const roomRedirect = canonicalRoomPath(url);
+    if (roomRedirect && (request.method === "GET" || request.method === "HEAD")) {
+      return new Response(null, { status: 302, headers: { location: roomRedirect, "cache-control": "no-store" } });
+    }
+
+    if (url.pathname === "/stats" || url.pathname === "/stats/") return servePublic("/stats.html");
+    if (url.pathname === "/api/stats") {
+      if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
+      return json(stats.dashboard(url.searchParams));
+    }
+
+    if (/^\/room(?:\/[a-z0-9-]+)?\/?$/.test(url.pathname)) return servePublic("/index.html");
+    const roomResponse = await roomRoutes.handle(request);
+    if (roomResponse) return roomResponse;
+    const authResponse = await auth.handle(request);
+    if (authResponse) return authResponse;
+
+    if (url.pathname.startsWith("/api/") || url.pathname === "/net") {
+      if ((request.method !== "GET" || url.pathname === "/net") && !auth.sameOrigin(request)) {
+        return json({ error: "Invalid origin" }, 403);
+      }
+    }
 
     if (url.pathname === "/net") {
       const upgraded = server.upgrade(request, {
@@ -72,23 +107,6 @@ const server = Bun.serve<SocketData>({
       return json(webTransportConfig);
     }
 
-    if (url.pathname === "/api/rooms" && request.method === "GET") {
-      return json({ rooms: rooms.publicRooms() });
-    }
-
-    if (url.pathname === "/api/rooms" && request.method === "POST") {
-      try {
-        return json(await rooms.createRoom(await request.json()), 201);
-      } catch (error) {
-        return json({ error: error instanceof Error ? error.message : "Could not create room" }, 400);
-      }
-    }
-
-    if (url.pathname === "/api/rooms/remembered" && request.method === "POST") {
-      const body = await request.json().catch(() => ({})) as { rooms?: Array<{ id: string; token: string }> };
-      return json({ rooms: rooms.rememberedRooms(Array.isArray(body.rooms) ? body.rooms : []) });
-    }
-
     if (url.pathname.startsWith("/api/map/")) {
       const name = await normalizeMapName(url.pathname.slice("/api/map/".length));
       const response: MapResponse = { map: await loadMap(name) };
@@ -112,7 +130,7 @@ const server = Bun.serve<SocketData>({
   },
   websocket: {
     open(ws: ServerWebSocket<SocketData>) {
-      rooms.addConnection({
+      endpoint.addConnection({
         id: ws.data.id,
         transport: "websocket",
         sendReliable: (message) => ws.send(message),
@@ -120,10 +138,10 @@ const server = Bun.serve<SocketData>({
       });
     },
     message(ws: ServerWebSocket<SocketData>, message: string | Buffer) {
-      rooms.handleRawMessage(ws.data.id, message.toString());
+      endpoint.handleRawMessage(ws.data.id, message.toString());
     },
     close(ws: ServerWebSocket<SocketData>) {
-      rooms.removeConnection(ws.data.id);
+      endpoint.removeConnection(ws.data.id);
     },
   },
 });

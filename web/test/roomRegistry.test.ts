@@ -14,23 +14,23 @@ describe("room registry", () => {
     expect(rooms.at(-1)?.name).toBe("Empty One");
   });
 
-  test("reveals private rooms only with a remembered credential and routes its hello", async () => {
+  test("keeps private rooms out of global lists and routes a scoped connection", async () => {
     registry = await RoomRegistry.create();
     const created = await registry.createRoom({
       name: "Secret CTF", visibility: "private", modes: ["ctf"], maps: ["ctf_B2b.pms"],
     });
-    expect(created.token).toBeDefined();
+    expect(created.url).toBe(`/room/${created.room.id}`);
     expect(registry.publicRooms().some((room) => room.id === created.room.id)).toBe(false);
-    expect(registry.rememberedRooms([{ id: created.room.id, token: "wrong" }])).toEqual([]);
-    expect(registry.rememberedRooms([{ id: created.room.id, token: created.token! }])).toHaveLength(1);
+    expect(registry.rememberedRooms([{ id: "unknown" }])).toEqual([]);
+    expect(registry.rememberedRooms([{ id: created.room.id }])).toHaveLength(1);
 
     const messages: ServerMessage[] = [];
     registry.addConnection({
-      id: "private-player", transport: "websocket",
+      id: "private-player", roomId: created.room.id, transport: "websocket",
       sendReliable: (json) => messages.push(JSON.parse(json)), sendUnreliable: () => undefined,
     });
     registry.handleParsedMessage("private-player", {
-      type: "hello", protocol: PROTOCOL_VERSION, roomId: created.room.id, roomToken: created.token,
+      type: "hello", protocol: PROTOCOL_VERSION, roomId: created.room.id,
     });
     await waitFor(() => messages.some((message) => message.type === "welcome"));
     expect(messages.find((message) => message.type === "welcome")).toMatchObject({ roomId: created.room.id });
@@ -49,7 +49,7 @@ describe("room registry", () => {
     for (const id of ["human-one", "human-two"]) {
       const messages: ServerMessage[] = [];
       registry.addConnection({
-        id, transport: "websocket",
+        id, roomId: created.room.id, identity: { provider: "x", xId: id, username: id }, transport: "websocket",
         sendReliable: (json) => messages.push(JSON.parse(json)), sendUnreliable: () => undefined,
       });
       registry.handleParsedMessage(id, {
@@ -63,7 +63,7 @@ describe("room registry", () => {
 
     const rejected: ServerMessage[] = [];
     registry.addConnection({
-      id: "human-three", transport: "websocket",
+      id: "human-three", roomId: created.room.id, identity: { provider: "x", xId: "3", username: "Third" }, transport: "websocket",
       sendReliable: (json) => rejected.push(JSON.parse(json)), sendUnreliable: () => undefined,
     });
     registry.handleParsedMessage("human-three", {

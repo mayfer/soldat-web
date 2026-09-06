@@ -142,6 +142,8 @@ function contentType(path: string): string {
       return "application/json; charset=utf-8";
     case ".png":
       return "image/png";
+    case ".svg":
+      return "image/svg+xml";
     case ".jpg":
     case ".jpeg":
       return "image/jpeg";

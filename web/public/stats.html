@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Global Stats · Soldat Web</title>
+    <meta name="description" content="Lifetime kills, deaths, points, flag captures, wins and losses across public Soldat Web rooms." />
+    <link rel="icon" href="/assets/shared/interface-gfx/dot.png" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/stats.css" />
+  </head>
+  <body class="stats-page">
+    <main class="stats-shell">
+      <header class="stats-header">
+        <div><p class="stats-eyebrow">SOLDAT WEB / PUBLIC ROOMS</p><h1>Global scoreboard</h1><p class="stats-subtitle">Every frag. Every flag. Your lifetime record.</p></div>
+        <a class="stats-back" href="/">Back to game <span aria-hidden="true">↗</span></a>
+      </header>
+      <section class="stats-totals" aria-label="Lifetime player totals">
+        <div><span>Kills</span><strong id="total-kills">—</strong></div>
+        <div><span>Deaths</span><strong id="total-deaths">—</strong></div>
+        <div class="stats-highlight"><span>Points</span><strong id="total-points">—</strong></div>
+        <div><span>Flags captured</span><strong id="total-flags">—</strong></div>
+        <div><span>Games won</span><strong id="total-wins">—</strong></div>
+        <div><span>Games lost</span><strong id="total-losses">—</strong></div>
+      </section>
+      <section class="stats-board" aria-labelledby="leaderboard-title">
+        <div class="stats-toolbar">
+          <div><h2 id="leaderboard-title">Player leaderboard</h2><p id="stats-coverage">Loading lifetime records…</p></div>
+          <div class="stats-controls">
+            <label><span>Find a player</span><input id="stats-search" type="search" placeholder="Username" maxlength="80" autocomplete="off" /></label>
+            <label><span>Sort by</span><select id="stats-sort"><option value="points">Points</option><option value="kills">Kills</option><option value="deaths">Deaths</option><option value="flags">Flags captured</option><option value="wins">Games won</option><option value="losses">Games lost</option></select></label>
+            <button id="stats-refresh" type="button">Refresh</button>
+          </div>
+        </div>
+        <p id="stats-error" role="alert" hidden></p>
+        <div class="stats-table-wrap" tabindex="0" role="region" aria-label="Scrollable player statistics">
+          <table>
+            <caption class="stats-sr-only">Lifetime statistics, sorted highest first by the selected stat</caption>
+            <thead><tr><th scope="col">#</th><th scope="col">Player</th><th scope="col" data-stat="kills">Kills</th><th scope="col" data-stat="deaths">Deaths</th><th scope="col" data-stat="points">Points</th><th scope="col" data-stat="flags">Flags</th><th scope="col" data-stat="wins">Won</th><th scope="col" data-stat="losses">Lost</th></tr></thead>
+            <tbody id="stats-rows"><tr><td colspan="8" class="stats-empty">Loading player stats…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="stats-board-footer">
+          <p id="stats-status" role="status" aria-live="polite">Updating…</p>
+          <nav aria-label="Leaderboard pages"><button id="stats-previous" type="button" disabled>Previous</button><span id="stats-page-number">Page 1</span><button id="stats-next" type="button" disabled>Next</button></nav>
+        </div>
+      </section>
+      <footer class="stats-notes">
+        <p><strong>How it counts.</strong> Kills exclude self-kills and friendly fire. Deaths include both. Points follow each mode’s individual score, including bonuses and penalties. Flags are captures in CTF and Infiltration.</p>
+        <p>Wins and losses are player results from completed rounds with opposing players or bots. Teams use team scores; solo modes use individual scores. Ties count as neither. Leaving before the finish counts as a loss. Combat during intermission does not count.</p>
+        <p><span class="stats-badge">GUEST</span> Legacy guest records are unverified. Private rooms do not contribute to global stats. Bot opponents count toward your stats, but bots do not appear here. <span id="stats-since"></span></p>
+      </footer>
+    </main>
+    <script type="module" src="/stats.js"></script>
+  </body>
+</html>

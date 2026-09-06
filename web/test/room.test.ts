@@ -17,6 +17,16 @@ import type { ObjectiveState, RoomConfig } from "../src/shared/gameModes";
 import { GameRoom, type RoomConnection } from "../src/server/room";
 
 describe("authoritative room handshake", () => {
+  test("a client map request cannot change the room map on join or a later hello", async () => {
+    const room = await GameRoom.create({ config: { name: "Server Map", visibility: "public", modePolicy: "fixed", modes: ["deathmatch"], mapPolicy: "fixed", maps: ["Arena.pms"], scoreLimit: 10, timeLimitMinutes: 10, maxPlayers: 16, botCount: 0 } });
+    const messages: ServerMessage[] = [];
+    room.addConnection({ id: "map-client", transport: "websocket", sendReliable: (json) => { messages.push(JSON.parse(json)); }, sendUnreliable: () => {} });
+    room.handleParsedMessage("map-client", { type: "hello", protocol: PROTOCOL_VERSION, map: "Airpirates.pms" });
+    await waitFor(() => messages.some((message) => message.type === "welcome"));
+    expect(messages.find((message) => message.type === "welcome")).toMatchObject({ map: "Arena.pms" });
+    room.handleParsedMessage("map-client", { type: "hello", protocol: PROTOCOL_VERSION, map: "ctf_B2b.pms" });
+    expect(room.summary().map).toBe("Arena.pms");
+  });
   test("does not create or publish a player until a valid hello", async () => {
     const room = await GameRoom.create();
     const reliable: ServerMessage[] = [];
@@ -728,7 +738,7 @@ describe("native Punch and Combat Knife cadence", () => {
       name: "Melee Cadence",
       visibility: "public",
       modePolicy: "fixed",
-      modes: ["knifeDeathmatch"],
+      modes: ["deathmatch"],
       mapPolicy: "fixed",
       maps: ["Arena.pms"],
       scoreLimit: 30,
@@ -756,6 +766,8 @@ describe("native Punch and Combat Knife cadence", () => {
     const player = debug.players.get("melee-player")!;
     const knife = room.getWeaponDefinitions().find((weapon) => weapon.name === "Combat Knife")!;
     const punch = room.getWeaponDefinitions().find((weapon) => weapon.name === "Punch")!;
+    player.weaponIndex = knife.index;
+    player.primaryWeaponIndex = knife.index;
     player.input = {
       ...createEmptyInput(),
       seq: 1,

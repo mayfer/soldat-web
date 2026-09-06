@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 404 92" role="img" aria-labelledby="title">
+  <title id="title">Soldat</title>
+  <defs>
+    <linearGradient id="red" x2="0" y2="1"><stop stop-color="#ef3927"/><stop offset=".5" stop-color="#ca281c"/><stop offset="1" stop-color="#681910"/></linearGradient>
+    <pattern id="stripes" width="3.2" height="92" patternUnits="userSpaceOnUse"><path d="M1.6 52L2.4 68V92H.8V68Z" fill="#141810"/></pattern>
+    <g id="letters" fill-rule="evenodd">
+      <path d="M15 1H46L60 14V29H35V18H28V35H45L61 49V73L45 87H15L1 74V57H27V71H35V53H16L1 40V15Z"/>
+      <path d="M85 1H118L132 14V73L116 87H85L71 73V15ZM97 18V71H106V18Z"/>
+      <path d="M142 1H167V70H191V87H142Z"/>
+      <path d="M199 1H243L260 15V72L244 87H199ZM225 18V71H234V18Z"/>
+      <path d="M287 1H321L339 87H313L310 68H293L290 87H265ZM301 19L296 51H308Z"/>
+      <path d="M347 1H400V18H385V87H361V18H347Z"/>
+    </g>
+    <clipPath id="letterClip" clip-rule="evenodd">
+      <path d="M15 1H46L60 14V29H35V18H28V35H45L61 49V73L45 87H15L1 74V57H27V71H35V53H16L1 40V15Z"/>
+      <path d="M85 1H118L132 14V73L116 87H85L71 73V15ZM97 18V71H106V18Z"/>
+      <path d="M142 1H167V70H191V87H142Z"/>
+      <path d="M199 1H243L260 15V72L244 87H199ZM225 18V71H234V18Z"/>
+      <path d="M287 1H321L339 87H313L310 68H293L290 87H265ZM301 19L296 51H308Z"/>
+      <path d="M347 1H400V18H385V87H361V18H347Z"/>
+    </clipPath>
+  </defs>
+  <use href="#letters" transform="translate(2 3)" fill="#080907" stroke="#080907" stroke-width="1.5"/>
+  <use href="#letters" fill="url(#red)" stroke="#f35237" stroke-opacity=".32" stroke-width=".6"/>
+  <g clip-path="url(#letterClip)"><path d="M0 88H402" stroke="#d83523" stroke-width="11"/><path d="M0 75H404" stroke="#932116" stroke-width="18"/><rect width="404" height="92" fill="url(#stripes)"/></g>
+</svg>

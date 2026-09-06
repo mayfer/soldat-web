@@ -72,7 +72,7 @@ describe("WebTransport wire protocol", () => {
       type: "hello",
       protocol: 1,
       name: "Fragmented player",
-      map: "Arena.pms",
+      roomId: "general",
     };
     const frame = encodeReliableMessage(message);
     const decoder = new ReliableMessageDecoder<ClientMessage>();
