@@ -16,7 +16,9 @@ else
   git clone --depth 1 --branch "$BASE_TAG" https://github.com/opensoldat/base.git "$BASE_TARGET"
 fi
 
-if [ -d "$SOURCE_TARGET/.git" ] && [ "$(git -C "$SOURCE_TARGET" rev-parse HEAD)" = "$SOURCE_REVISION" ]; then
+if [ -f "$SOURCE_TARGET/UPSTREAM_REVISION" ] && [ "$(cat "$SOURCE_TARGET/UPSTREAM_REVISION")" = "$SOURCE_REVISION" ] && [ -f "$SOURCE_TARGET/shared/mechanics/Sprites.pas" ]; then
+  echo "Bundled OpenSoldat reference source already present at $SOURCE_TARGET"
+elif [ -d "$SOURCE_TARGET/.git" ] && [ "$(git -C "$SOURCE_TARGET" rev-parse HEAD)" = "$SOURCE_REVISION" ]; then
   echo "OpenSoldat reference source already pinned at $SOURCE_TARGET"
 elif [ -e "$SOURCE_TARGET" ]; then
   echo "Refusing to replace a different source checkout: $SOURCE_TARGET" >&2

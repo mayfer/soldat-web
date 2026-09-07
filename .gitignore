@@ -1,7 +1,3 @@
-# Ignore imported original Soldat trees.
-soldat-base-master/
-soldat-source/
-
 # Keep the Bun web app, but ignore generated local artifacts.
 web/node_modules/
 web/dist/

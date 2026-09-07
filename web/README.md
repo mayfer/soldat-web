@@ -9,10 +9,16 @@ reinvention.
 
 - [Bun](https://bun.sh/) for the authoritative server and browser bundle
 - OpenSSL for a short-lived local WebTransport certificate
-- the OpenSoldat base and reference-source checkouts beside this directory
+- the bundled OpenSoldat base and reference source beside this directory
 
-The existing local checkouts are used automatically. To fetch the pinned
-versions into an otherwise empty parent directory:
+The repository includes `soldat-base-master/` (base v0.2 game assets) and
+`soldat-source/` (original Pascal reference code, revision recorded in
+`UPSTREAM_REVISION`). Both are tracked directly; no submodule setup is needed.
+The web port loads the base assets at runtime and uses the Pascal code as its
+behavioral reference. Development of the browser port happens in `web/`.
+
+The bundled directories are used automatically. To fetch the pinned
+versions if they are absent from the parent directory:
 
 ```sh
 cd web
