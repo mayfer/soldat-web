@@ -7,10 +7,10 @@ import {
 import type { WeaponListResponse } from "./weapons";
 import type { FlagKind, RoundState, RoomConfig, RoomSummary, TeamId } from "./gameModes";
 
-// v15 adds native E-key frag-grenade input and Throw animation snapshots.
-// Snapshot codec v13 carries that appended animation id while retaining the
-// existing player/projectile/pickup field layout.
-export const PROTOCOL_VERSION = 16;
+// v17 consumes inputs in tick order and repeats recent samples in datagrams.
+// Snapshot layout is unchanged; inputSeq now acknowledges applied inputs.
+export const PROTOCOL_VERSION = 17;
+export const MAX_INPUT_HISTORY = 2;
 
 export type TransportName = "websocket" | "webtransport";
 
@@ -26,6 +26,8 @@ export type ClientHelloMessage = {
 export type ClientInputMessage = {
   type: "input";
   input: InputState;
+  /** Older samples in ascending sequence order, repeated for datagram loss. */
+  previousInputs?: InputState[];
 };
 
 export type ClientRespawnMessage = {
@@ -296,7 +298,20 @@ export function parseClientMessage(value: unknown): ClientMessage | undefined {
       };
     case "input": {
       const input = parseInputState(value.input);
-      return input ? { type: "input", input } : undefined;
+      if (!input) return undefined;
+      if (value.previousInputs === undefined) return { type: "input", input };
+      if (!Array.isArray(value.previousInputs) || value.previousInputs.length > MAX_INPUT_HISTORY) {
+        return undefined;
+      }
+      const previousInputs: InputState[] = [];
+      let previousSequence = -1;
+      for (const raw of value.previousInputs) {
+        const sample = parseInputState(raw);
+        if (!sample || sample.seq <= previousSequence || sample.seq >= input.seq) return undefined;
+        previousInputs.push(sample);
+        previousSequence = sample.seq;
+      }
+      return { type: "input", input, previousInputs };
     }
     case "respawn":
       return { type: "respawn" };

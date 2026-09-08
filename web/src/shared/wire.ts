@@ -19,9 +19,9 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 /**
- * Inputs and snapshots are superseded by newer state, so WebTransport may send
- * them as QUIC datagrams. Everything that changes durable game state is kept on
- * a reliable stream.
+ * Snapshots and inputs use QUIC datagrams. Input packets repeat recent samples
+ * to retain short key transitions through brief loss; accepted samples are
+ * consumed in order. Gameplay events use a reliable stream.
  */
 export function deliveryForClientMessage(message: ClientMessage): Delivery {
   return message.type === "input" ? "unreliable" : "reliable";

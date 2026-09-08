@@ -49,6 +49,24 @@ and 144 Hz render cadence.
 
 ### Implemented: movement branches, jumps, prone, rolls, and jets
 
+The jump/flight responsiveness audit found a transport/timing mismatch: browser
+prediction advanced once per `setInterval(1000/60)` callback while the server
+advanced by elapsed time, and each arriving input overwrote the previous one
+before the world tick. A short release/re-press burst could therefore erase
+the Run transition needed to restart JumpSide (`Control.pas:1777-1869,1946-1967`).
+The snapshot even acknowledged those overwritten inputs, preventing replay.
+
+Protocol v17 uses an elapsed-time client clock and a bounded queue that consumes
+one accepted input per server tick. Each datagram repeats up to two preceding
+samples within the safe payload budget. Duplicate/stale sequences are ignored;
+missing sequences never block simulation. Queue overflow keeps the newest eight
+samples, and prolonged loss still requires authoritative reconciliation. Tests
+cover exact 60 Hz cadence under timer jitter, burst and lost-release delivery,
+acknowledgements after simulation, and a 180-tick chained uphill-jump/jet trace
+across changing slopes. No jump impulses, slope collision rules, or jet forces
+were changed by this audit. The earlier vertical-jump timing adjustment remains
+as documented below.
+
 The invented `-135`/`-120` launch impulses, side boost, and normal displacement
 were removed. Vertical jump keeps the source's six `forceY=-0.66` impulses but
 intentionally queues them on frames 6–11 instead of 9–14, reducing input-to-lift

@@ -111,6 +111,7 @@ describe('live primary reloads', () => {
     player.ammoByWeapon[primary] = 3;
     for (const [i, index] of [player.secondaryWeaponIndex!, primary].entries()) {
       value.handleParsedMessage(player.id, {type: 'input', input: {...createEmptyInput(), seq: i + 1, weaponIndex: index}});
+      debug(value).step(1 / 60);
       expect(player.weaponIndex).toBe(index);
       expect(player.reloadTimer).toBe(0);
     }

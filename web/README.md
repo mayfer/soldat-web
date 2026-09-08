@@ -196,14 +196,22 @@ Useful narrower checks are `bun run test` and `bun run typecheck`.
   in the primary path.
 - Hello/welcome, maps, notices, gameplay events, and respawn use a
   length-prefixed reliable bidirectional stream.
-- Current input and snapshots use QUIC datagrams because a newer state replaces
-  an older one. Snapshot datagrams use a compact versioned binary codec and
+- Input and snapshots use QUIC datagrams. Input packets repeat up to two recent
+  samples, trimmed to the safe datagram size, so a brief loss can recover a jump
+  release followed by another press. The server consumes accepted samples in
+  order, one per world tick, and acknowledges them only after simulation. Its
+  queue is capped at eight samples to bound backlog after a stall.
+  Snapshot datagrams use a compact versioned binary codec and
   tick-tagged fragmentation above the negotiated/path-safe payload; incomplete
   old ticks are abandoned instead of blocking reliable events.
 - The browser rebuilds local prediction from authoritative movement state and
   replays only input sequence numbers the server has not acknowledged. Small
   reconciliations preserve the exact last rendered pose and decay visually,
   without feeding smoothing back into Soldat's fixed-step physics.
+- Client input/prediction uses elapsed time at exactly 60 Hz. Timer, render,
+  and control-event callbacks pump the same clock; delayed callbacks retain
+  fractional time instead of changing simulation speed. This prevents timer
+  rounding/drift from periodically losing or repeating a predicted input tick.
 - Predicted shots carry cumulative `fireId` and pellet identities through the
   authoritative server and snapshot codec. The client merges by identity,
   renders exactly one projectile, and decays trajectory error over 60 ms;
@@ -240,6 +248,9 @@ Useful narrower checks are `bun run test` and `bun run typecheck`.
   selecting their next map-authored spawn.
 
 ## Parity status
+
+The [jump and flight feel investigation](MOVEMENT_FEEL.md) documents the original
+movement timing, reproduced input-loss/clock defects, fixes, and playtest limits.
 
 The source audit and exact references live in `PARITY_AUDIT.md`. Implemented
 parity includes fixed-tick Euler/control ordering, native roll/jet timing,

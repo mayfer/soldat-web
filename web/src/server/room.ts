@@ -14,6 +14,7 @@ import type {
 import { PROTOCOL_VERSION, parseClientMessage } from "../shared/protocol";
 import type { PmsMap } from "../shared/pms";
 import { deliveryForServerMessage } from "../shared/wire";
+import { PlayerInputQueue } from "../shared/inputStream";
 import { nextAuthoritativeFireId } from "../shared/projectileReconciliation";
 import type { GostekAnimationLibrary } from "../shared/gostek";
 import {
@@ -170,6 +171,7 @@ export class GameRoom {
   private readonly lastMedicalPickupTick = new Map<string, number>();
   private readonly helloReceived = new Set<string>();
   private readonly lastInputTick = new Map<string, number>();
+  private readonly inputQueues = new Map<string, PlayerInputQueue>();
   private readonly conflictingActionHistory = new Map<
     string,
     Pick<
@@ -288,6 +290,7 @@ export class GameRoom {
     this.players.delete(id);
     this.helloReceived.delete(id);
     this.lastInputTick.delete(id);
+    this.inputQueues.delete(id);
     this.conflictingActionHistory.delete(id);
     this.lastFiredClientId.delete(id);
     this.lastThrowId.delete(id);
@@ -467,67 +470,14 @@ export class GameRoom {
       }
       case "input": {
         const player = this.players.get(id);
-        if (!player) {
-          return;
+        if (!player || !this.helloReceived.has(id)) return;
+        let queue = this.inputQueues.get(id);
+        if (!queue) {
+          queue = new PlayerInputQueue();
+          this.inputQueues.set(id, queue);
         }
-        if (!this.helloReceived.has(id) || message.input.seq <= player.input.seq) {
-          return;
-        }
-        const resolvedInput = this.resolveActionInput(id, message.input);
-        const previousWeapon = player.weaponIndex;
-        const lastThrowId = this.lastThrowId.get(id) ?? 0;
-        if (
-          resolvedInput.throwId > lastThrowId &&
-          !this.pendingThrowCommands.has(id)
-        ) {
-          // Keep the weapon and event aim that existed when this cumulative
-          // command was first observed. If its release datagram was dropped,
-          // a newer sample may already advertise Punch after local prediction.
-          this.pendingThrowCommands.set(id, {
-            throwId: resolvedInput.throwId,
-            chargeTicks: resolvedInput.throwChargeTicks,
-            weaponIndex: player.weaponIndex,
-            aimX: resolvedInput.aimX,
-            aimY: resolvedInput.aimY,
-            releaseState: inputThrownKnifeReleaseState(resolvedInput),
-          });
-        }
-        const pendingThrow = this.pendingThrowCommands.get(id);
-        const requestedOwned = resolvedInput.weaponIndex === player.primaryWeaponIndex ||
-          resolvedInput.weaponIndex === player.secondaryWeaponIndex;
-        const retainThrowWeapon = pendingThrow?.weaponIndex === player.weaponIndex;
-        const requestedWeapon =
-          requestedOwned &&
-          !this.pendingWeaponDrops.has(id) &&
-          !retainThrowWeapon
-            ? resolvedInput.weaponIndex
-            : player.weaponIndex;
-        const switched = switchWeapon(player, requestedWeapon, this.weapons);
-        player.input = { ...resolvedInput, weaponIndex: requestedWeapon };
-        this.lastInputTick.set(id, this.tick);
-        if (switched) {
-          const weapon = weaponByIndex(this.weapons, player.weaponIndex);
-          this.broadcastEvent({
-            kind: "weaponSwitch",
-            x: player.x,
-            y: player.y,
-            playerId: player.id,
-            weaponIndex: player.weaponIndex,
-            weaponName: weapon.name,
-            sound: weaponSwitchSound(previousWeapon, player.weaponIndex),
-          });
-        }
-        const inputWeapon = weaponByIndex(this.weapons, player.weaponIndex);
-        if (
-          player.input.throwWeapon &&
-          inputWeapon.name === "Combat Knife" &&
-          player.bodyAnimation !== "throwWeapon" &&
-          canBeginWeaponThrow(player, inputWeapon.name)
-        ) {
-          player.bodyAnimation = "throwWeapon";
-          player.bodyFrame = 1;
-          player.bodyFrameTick = 0;
-          player.bodyAnimationSpeed = 2;
+        for (const sample of [...(message.previousInputs ?? []), message.input]) {
+          if (queue.push(sample, player.input.seq)) this.lastInputTick.set(id, this.tick);
         }
         break;
       }
@@ -1263,6 +1213,65 @@ export class GameRoom {
     }
   }
 
+  private applyPlayerInput(player: SimPlayer, input: InputState): void {
+    const id = player.id;
+    const resolvedInput = this.resolveActionInput(id, input);
+    const previousWeapon = player.weaponIndex;
+    const lastThrowId = this.lastThrowId.get(id) ?? 0;
+    if (
+      resolvedInput.throwId > lastThrowId &&
+      !this.pendingThrowCommands.has(id)
+    ) {
+      // Keep the weapon and event aim that existed when this cumulative
+      // command was first observed. If its release datagram was dropped,
+      // a newer sample may already advertise Punch after local prediction.
+      this.pendingThrowCommands.set(id, {
+        throwId: resolvedInput.throwId,
+        chargeTicks: resolvedInput.throwChargeTicks,
+        weaponIndex: player.weaponIndex,
+        aimX: resolvedInput.aimX,
+        aimY: resolvedInput.aimY,
+        releaseState: inputThrownKnifeReleaseState(resolvedInput),
+      });
+    }
+    const pendingThrow = this.pendingThrowCommands.get(id);
+    const requestedOwned = resolvedInput.weaponIndex === player.primaryWeaponIndex ||
+      resolvedInput.weaponIndex === player.secondaryWeaponIndex;
+    const retainThrowWeapon = pendingThrow?.weaponIndex === player.weaponIndex;
+    const requestedWeapon =
+      requestedOwned &&
+      !this.pendingWeaponDrops.has(id) &&
+      !retainThrowWeapon
+        ? resolvedInput.weaponIndex
+        : player.weaponIndex;
+    const switched = switchWeapon(player, requestedWeapon, this.weapons);
+    player.input = { ...resolvedInput, weaponIndex: requestedWeapon };
+    if (switched) {
+      const weapon = weaponByIndex(this.weapons, player.weaponIndex);
+      this.broadcastEvent({
+        kind: "weaponSwitch",
+        x: player.x,
+        y: player.y,
+        playerId: player.id,
+        weaponIndex: player.weaponIndex,
+        weaponName: weapon.name,
+        sound: weaponSwitchSound(previousWeapon, player.weaponIndex),
+      });
+    }
+    const inputWeapon = weaponByIndex(this.weapons, player.weaponIndex);
+    if (
+      player.input.throwWeapon &&
+      inputWeapon.name === "Combat Knife" &&
+      player.bodyAnimation !== "throwWeapon" &&
+      canBeginWeaponThrow(player, inputWeapon.name)
+    ) {
+      player.bodyAnimation = "throwWeapon";
+      player.bodyFrame = 1;
+      player.bodyFrameTick = 0;
+      player.bodyAnimationSpeed = 2;
+    }
+  }
+
   private pumpClock(now: number): void {
     if (this.humanPlayerCount === 0) {
       this.lastClockAt = now;
@@ -1283,6 +1292,11 @@ export class GameRoom {
 
   private step(dt: number): void {
     this.tick += 1;
+    for (const [id, queue] of this.inputQueues) {
+      const player = this.players.get(id);
+      const sample = queue.shift();
+      if (player && sample) this.applyPlayerInput(player, sample);
+    }
     for (const [id, brain] of this.bots) {
       const player = this.players.get(id);
       if (!player) continue;

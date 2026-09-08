@@ -34,6 +34,7 @@ import {
 } from "../src/shared/sim";
 import type { GostekAnimationLibrary } from "../src/shared/gostek";
 import type { WeaponDefinition } from "../src/shared/weapons";
+import { PlayerInputQueue, inputMessageWithHistory } from "../src/shared/inputStream";
 
 describe("player movement simulation", () => {
   test("starts a native manual reload from partial or empty ammo", () => {
@@ -590,6 +591,61 @@ describe("player movement simulation", () => {
     }
 
     expect(player.x).toBeGreaterThan(20);
+  });
+
+  test("preserves chained uphill jumps into flight when inputs arrive in bursts", () => {
+    const points = [[-1000, 0], [-600, 20], [-300, 100], [0, 140], [300, 220], [600, 260], [1000, 400]];
+    const polygons: PmsPolygon[] = [];
+    for (let i = 1; i < points.length; i++) {
+      const [x0, y0] = points[i - 1]!;
+      const [x1, y1] = points[i]!;
+      polygons.push(polygon([vertex(x0!, y0!), vertex(x1!, y1!), vertex(x1!, 900)]));
+      polygons.push(polygon([vertex(x0!, y0!), vertex(x1!, 900), vertex(x0!, 900)]));
+    }
+    const map = {
+      ...slopeMap(), polygons,
+      sectorsDivision: 2000,
+      sectors: testSectors(polygons.map((_, i) => i + 1)),
+    };
+    const direct = testPlayer(450, 238);
+    direct.direction = -1;
+    direct.input.aimX = -1500;
+    for (let tick = 0; tick < 30; tick++) stepPlayer(direct, map, 1 / 60);
+    const received = structuredClone(direct);
+    const queue = new PlayerInputQueue();
+    const samples = [];
+    let jumps = 0;
+    for (let tick = 0; tick < 180; tick++) {
+      const sample = {
+        ...createEmptyInput(), seq: tick + 1, left: true,
+        jump: tick < 140 && tick % 20 < 10, jet: tick >= 140,
+        aimX: -1500, aimY: 0,
+      };
+      const wasJumping = direct.legsAnimation === "jumpSide";
+      direct.input = { ...sample };
+      stepPlayer(direct, map, 1 / 60);
+      if (!wasJumping && direct.legsAnimation === "jumpSide") jumps++;
+      samples.push(sample);
+      if (samples.length % 3 === 0) {
+        // Two missing datagrams followed by a burst containing their history.
+        const packet = inputMessageWithHistory(sample, samples.slice(-3, -1));
+        for (const input of [...(packet.previousInputs ?? []), packet.input]) {
+          queue.push(input, received.input.seq);
+        }
+        for (let step = 0; step < 3; step++) {
+          received.input = queue.shift()!;
+          stepPlayer(received, map, 1 / 60);
+        }
+        expect(received).toEqual(direct);
+      }
+    }
+    expect(jumps).toBeGreaterThanOrEqual(3);
+    expect(direct.x).toBeLessThan(0);
+    expect(direct.y).toBeLessThan(140);
+    expect(direct.vx).toBeLessThan(-120);
+    expect(direct.vy).toBeLessThan(0);
+    expect(direct.onGround).toBe(false);
+    expect(direct.jetFuel).toBeLessThan(200);
   });
 
   test("consults only the native sector candidate list for player probes", () => {

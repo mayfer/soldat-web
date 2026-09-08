@@ -1,6 +1,7 @@
 import { effectiveWeaponIds, modeWeaponIds, selectableWeapon, ROOM_WEAPON_IDS, weaponShortcut, weaponShortcutSlot } from "../src/shared/weaponRules";
 import { createLeaderboard } from "./leaderboard";
 import { privatePlayerName } from "../src/shared/playerIdentity";
+import { InputClock, inputMessageWithHistory } from "../src/shared/inputStream";
 import {
   averageVertexColor,
   rgba,
@@ -83,7 +84,7 @@ import type {
   RoomListResponse,
   RememberedRoomCredential,
 } from "../src/shared/protocol";
-import { PROTOCOL_VERSION } from "../src/shared/protocol";
+import { MAX_INPUT_HISTORY, PROTOCOL_VERSION } from "../src/shared/protocol";
 import { GAME_MODES, MODE_LABELS, defaultScoreLimit, inferredMapModes, objectivePresentationPosition, type GameMode, type RoomSummary, type RoundState } from "../src/shared/gameModes";
 import { soldatSpatialAudioInstructions } from "../src/shared/spatialAudio";
 import {
@@ -410,6 +411,8 @@ let weaponHudSignature = "";
 let pendingInputs: InputState[] = [];
 let localVisualCorrection: VisualCorrection = { x: 0, y: 0 };
 let lastLocalPredictionAt = 0;
+const inputClock = new InputClock();
+let recentInputSamples: InputState[] = [];
 let localRenderedPosition: Vec2 | undefined;
 let throwHeldLastTick = false;
 let throwConsumedForHold = false;
@@ -549,7 +552,8 @@ async function boot(): Promise<void> {
   audio.preload(PRELOADED_SOUND_FILES);
   resizeCanvas();
   requestAnimationFrame(draw);
-  setInterval(sendInput, 1000 / 60);
+  inputClock.reset(performance.now());
+  setInterval(() => pumpInputClock(performance.now()), 4);
   await joinRoom(invitedRoom);
 }
 
@@ -809,6 +813,7 @@ async function loadMap(mapName: string): Promise<void> {
 function bindEvents(): void {
   window.addEventListener("resize", resizeCanvas);
   window.addEventListener("keydown", (event) => {
+    pumpInputClock(performance.now());
     audio.unlock();
     if (!lobby.hidden || leaderboard.open) return;
     if (event.code === "Tab" && localId && !configPanelOpen && (!isFormControl(event.target) || leaderboard.matchOpen)) {
@@ -842,11 +847,15 @@ function bindEvents(): void {
     }
   });
   window.addEventListener("keyup", (event) => {
+    pumpInputClock(performance.now());
     keys.delete(event.code);
     if (event.code === "Tab" && leaderboard.matchOpen) { leaderboard.showMatch(false); event.preventDefault(); }
   });
   window.addEventListener("blur", () => { clearGameControls(); leaderboard.showMatch(false); });
-  window.addEventListener("mouseup", () => { mouse.down = false; mouse.rightDown = false; });
+  window.addEventListener("mouseup", () => {
+    pumpInputClock(performance.now());
+    mouse.down = false; mouse.rightDown = false;
+  });
   window.addEventListener("pointerdown", () => audio.unlock());
   configClose.addEventListener("click", () => setConfigPanelOpen(false));
   document.querySelector<HTMLButtonElement>("#resumeGame")!.addEventListener("click", () => setConfigPanelOpen(false));
@@ -857,6 +866,7 @@ function bindEvents(): void {
     updateMouseWorld();
   });
   canvas.addEventListener("mousedown", (event) => {
+    pumpInputClock(performance.now());
     if (configPanelOpen || leaderboard.open || leaderboard.matchOpen) return;
     canvas.focus();
     if (event.button === 0) {
@@ -867,6 +877,7 @@ function bindEvents(): void {
     }
   });
   canvas.addEventListener("mouseup", (event) => {
+    pumpInputClock(performance.now());
     if (event.button === 0) {
       mouse.down = false;
     }
@@ -1004,7 +1015,15 @@ function updateCameraProjection(): void {
   updateMouseWorld();
 }
 
-function sendInput(): void {
+function pumpInputClock(now: number): void {
+  if (!net || !map || !localId) {
+    inputClock.reset(now);
+    return;
+  }
+  inputClock.advance(now, sendInput);
+}
+
+function sendInput(tickAt: number): void {
   if (!net || !map) {
     return;
   }
@@ -1018,7 +1037,7 @@ function sendInput(): void {
   input.reload = resolvedActions.reload;
   processThrowControlTick(rawThrowWeapon);
   const sample = { ...input };
-  predictLocalPlayer(sample);
+  predictLocalPlayer(sample, tickAt);
   predictLocalReload();
   predictLocalFire();
   predictLocalThrow(sample);
@@ -1029,7 +1048,8 @@ function sendInput(): void {
     localPredicted.input.fireId = input.fireId;
   }
   pendingInputs = recordPendingInput(pendingInputs, sample);
-  net.send({ type: "input", input: sample });
+  net.send(inputMessageWithHistory(sample, recentInputSamples));
+  recentInputSamples = [...recentInputSamples, { ...sample }].slice(-MAX_INPUT_HISTORY);
   if (localPredicted) {
     localPredicted.wasFiring = sample.fire;
   }
@@ -1143,6 +1163,8 @@ function handleServerMessage(message: ServerMessage): void {
       projectileFirstSeenAt.clear();
       localPredicted = undefined;
       pendingInputs = [];
+      recentInputSamples = [];
+      inputClock.reset(performance.now());
       resetLocalPredictionRendering();
       latestSnapshotTick = message.tick - 1;
       snapshotHistory.length = 0;
@@ -1159,6 +1181,8 @@ function handleServerMessage(message: ServerMessage): void {
         localPredicted = undefined;
         nextPredictedFireAt = 0;
         pendingInputs = [];
+        recentInputSamples = [];
+        inputClock.reset(performance.now());
         resetLocalPredictionRendering();
         selectedMap = message.map;
         mapSelect.value = selectedMap;
@@ -1538,6 +1562,7 @@ function emitFootDust(player: SnapshotPlayer, facing: number): void {
 
 function draw(now = 0): void {
   requestAnimationFrame(draw);
+  pumpInputClock(performance.now());
   updateFps(now);
   advanceKillPresentation(now);
   if (!map) {
@@ -3245,7 +3270,7 @@ function resetLocalPredictionRendering(): void {
   localRenderedPosition = undefined;
 }
 
-function predictLocalPlayer(sample: InputState): void {
+function predictLocalPlayer(sample: InputState, tickAt: number): void {
   if (!localPredicted || !map || localPredicted.health <= 0) {
     return;
   }
@@ -3282,7 +3307,7 @@ function predictLocalPlayer(sample: InputState): void {
     audio.play("roll.wav", 1);
     recordPredictedLocalEvent("roll", undefined);
   }
-  lastLocalPredictionAt = performance.now();
+  lastLocalPredictionAt = tickAt;
 }
 
 function isRollAnimation(animation: SimPlayer["bodyAnimation"]): boolean {
@@ -5196,7 +5221,7 @@ class NetClient {
   send(message: ClientMessage): void {
     if (this.reliableWriter && this.datagramWriter) {
       if (deliveryForClientMessage(message) === "unreliable") {
-        // A newer input completely supersedes an older queued input.
+        // Recent samples in the next datagram recover brief backpressure.
         if ((this.datagramWriter.desiredSize ?? 1) > 0) {
           void this.datagramWriter.write(encodeDatagramMessage(message)).catch(() => undefined);
         }
@@ -5413,7 +5438,7 @@ class NetClient {
   }
 }
 
-function decodeBase64(value: string): Uint8Array {
+function decodeBase64(value: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
 }
 

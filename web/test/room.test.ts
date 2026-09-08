@@ -87,6 +87,49 @@ describe("authoritative room handshake", () => {
   });
 });
 
+describe("authoritative movement input", () => {
+  test.each(["websocket", "webtransport"] as const)("%s keeps a jump release and re-press that arrive before the same server tick", async (transport) => {
+    const room = await GameRoom.create();
+    room.addConnection({
+      id: "jump-stream", transport,
+      sendReliable: () => {}, sendUnreliable: () => {},
+    });
+    room.handleParsedMessage("jump-stream", { type: "hello", protocol: PROTOCOL_VERSION });
+    const debug = room as unknown as {
+      players: Map<string, SimPlayer>;
+      step(dt: number): void;
+      snapshot(): ServerSnapshotMessage;
+    };
+    await waitFor(() => debug.players.size === 1);
+    const player = debug.players.get("jump-stream")!;
+    player.input = { ...createEmptyInput(), seq: 10, right: true, jump: true };
+    player.legsAnimation = "jumpSide";
+    player.legsFrame = 20;
+    const release = { ...player.input, seq: 11, jump: false };
+    const press = { ...player.input, seq: 12 };
+    if (transport === "websocket") {
+      room.handleParsedMessage(player.id, { type: "input", input: release });
+      room.handleParsedMessage(player.id, { type: "input", input: press });
+    } else {
+      // The release datagram was lost, but the next packet repeats it.
+      room.handleParsedMessage(player.id, { type: "input", input: press, previousInputs: [release] });
+      room.handleParsedMessage(player.id, { type: "input", input: press, previousInputs: [release] });
+    }
+
+    // Receipt alone cannot acknowledge a tick that has never been simulated.
+    expect(debug.snapshot().players[0]!.inputSeq).toBe(10);
+    debug.step(1 / 60);
+    expect(player.input.seq).toBe(11);
+    expect(player.legsAnimation as string).toBe("run");
+    player.onGround = true;
+    debug.step(1 / 60);
+    expect(player.input.seq).toBe(12);
+    expect(player.legsAnimation).toBe("jumpSide");
+    expect(player.legsFrame).toBe(2);
+    expect(debug.snapshot().players[0]!.inputSeq).toBe(12);
+  });
+});
+
 describe("native roll presentation events", () => {
   test("plays jump.wav once when a valid jump animation starts", async () => {
     const room = await GameRoom.create();
@@ -386,8 +429,8 @@ describe("manual reload and native map kits", () => {
       },
     });
 
-    expect(player.input).toMatchObject({ grenade: true, reload: false });
     debug.step(1 / 60);
+    expect(player.input).toMatchObject({ grenade: true, reload: false });
     expect(player.bodyAnimation).toBe("throw");
     expect(player.reloadTimer).toBe(0);
   });
@@ -667,6 +710,7 @@ describe("live loadout and team selection", () => {
     const debug = room as unknown as {
       players: Map<string, SimPlayer>;
       resetPlayerWeapons(player: SimPlayer): void;
+      step(dt: number): void;
     };
     await waitFor(() => debug.players.size === 1);
     const player = debug.players.get("loadout-player")!;
@@ -705,6 +749,7 @@ describe("live loadout and team selection", () => {
         weaponIndex: knife.index,
       },
     });
+    debug.step(1 / 60);
     expect(player.weaponIndex).toBe(knife.index);
 
     // A death/round weapon reset preserves the chosen live primary.
@@ -921,7 +966,8 @@ describe("knife-only deathmatch and weapon things", () => {
         aimX: releaseAimX, aimY: releaseAimY,
       },
     });
-    await waitFor(() => player.bodyAnimation === "throwWeapon");
+    debug.step(1 / 60);
+    expect(player.bodyAnimation as string).toBe("throwWeapon");
     expect(player.bodyAnimationSpeed).toBe(2);
     expect(debug.projectiles.size).toBe(0);
 
