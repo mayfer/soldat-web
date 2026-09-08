@@ -410,6 +410,7 @@ let availableMaps: string[] = [];
 let roundState: RoundState | undefined;
 let roomAllowedWeapons: readonly string[] = ROOM_WEAPON_IDS;
 let weaponHudSignature = "";
+let weaponPreviewAnimation: Animation | undefined;
 let pendingInputs: InputState[] = [];
 let localVisualCorrection: VisualCorrection = { x: 0, y: 0 };
 let lastLocalPredictionAt = 0;
@@ -1241,7 +1242,7 @@ function handleServerMessage(message: ServerMessage): void {
         restorePreferredWeapon = false;
         try {
           const preferred = readWeaponPreference(localStorage, currentWeaponChoices());
-          if (preferred) selectWeaponFromMenu(preferred.index);
+          if (preferred) selectWeaponFromMenu(preferred.index, false);
         } catch { /* Browser storage can be disabled. */ }
       }
       playersLabel.textContent = String(message.players.length);
@@ -3772,13 +3773,18 @@ function renderWeaponHud(): void {
     button.type = "button";
     button.setAttribute("aria-pressed", String(weapon.index === selectedWeaponIndex));
     const key = document.createElement("kbd"); key.textContent = weaponShortcut(slot);
-    const name = document.createElement("span"); name.textContent = weapon.name;
-    button.append(key, name);
+    button.setAttribute("aria-label", `${weapon.name} (${weaponShortcut(slot)})`);
+    button.title = `${weapon.name} · ${weaponShortcut(slot)}`;
+    const icon = document.createElement("img");
+    icon.src = weaponMenuImage(weapon);
+    icon.alt = "";
+    icon.draggable = false;
+    button.append(key, icon);
     button.addEventListener("click", () => { selectWeaponFromMenu(weapon.index); canvas.focus(); });
     list.append(button);
   }
   const grenades = effectiveWeaponIds(roundState?.mode ?? "deathmatch", roomAllowedWeapons).includes("grenade");
-  document.querySelector<HTMLElement>("#weaponHudHint")!.textContent = `${grenades ? "E · Grenade / " : ""}Q / wheel · primary / secondary`;
+  document.querySelector<HTMLElement>("#weaponHudHint")!.textContent = `Q / wheel · swap${grenades ? " · E grenade" : ""}`;
 }
 
 function selectWeapon(index: number): void {
@@ -3811,7 +3817,32 @@ function selectWeapon(index: number): void {
   }
 }
 
-function selectWeaponFromMenu(index: number): void {
+function weaponMenuImage(weapon: WeaponDefinition): string {
+  const file = weapon.index < 9 ? String(weapon.index + 1)
+    : weapon.index === 9 ? "0" : weapon.index === 10 ? "10"
+    : weapon.id === "combat-knife" ? "knife"
+    : weapon.id === "m72-law" ? "law" : weapon.id;
+  return `/assets/shared/interface-gfx/guns/${file}.png`;
+}
+
+function showWeaponPreview(weapon: WeaponDefinition): void {
+  const preview = document.querySelector<HTMLElement>("#weaponPreview")!;
+  weaponPreviewAnimation?.cancel();
+  document.querySelector<HTMLImageElement>("#weaponPreviewImage")!.src = weaponMenuImage(weapon);
+  document.querySelector<HTMLElement>("#weaponPreviewName")!.textContent = weapon.name;
+  preview.hidden = false;
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  weaponPreviewAnimation = preview.animate(
+    reducedMotion ? [{ opacity: 1 }, { opacity: 1 }] : [
+      { opacity: 0, offset: 0 }, { opacity: 1, offset: .1 },
+      { opacity: 1, offset: .75 }, { opacity: 0, offset: 1 },
+    ],
+    { duration: 1600, easing: "ease-out" },
+  );
+  weaponPreviewAnimation.onfinish = () => { preview.hidden = true; };
+}
+
+function selectWeaponFromMenu(index: number, preview = true): void {
   if (!localPredicted || index < 0 || index >= weapons.length) {
     weaponSelect.value = String(selectedWeaponIndex);
     return;
@@ -3821,6 +3852,7 @@ function selectWeaponFromMenu(index: number): void {
   try { saveWeaponPreference(localStorage, weapon); } catch { /* Browser storage can be disabled. */ }
   if (weapon.name === "Combat Knife" || index === localPredicted.primaryWeaponIndex || index === localPredicted.secondaryWeaponIndex) {
     selectWeapon(index);
+    if (preview && selectedWeaponIndex === index) showWeaponPreview(weapon);
     return;
   }
   if (!isLoadoutPrimaryWeapon(weapon)) {
@@ -3836,6 +3868,7 @@ function selectWeaponFromMenu(index: number): void {
   net?.send({ type: "loadout", primaryWeaponIndex: index });
   selectWeapon(index);
   startReload(localPredicted, weapon);
+  if (preview) showWeaponPreview(weapon);
 }
 
 function switchOwnedWeapon(): void {

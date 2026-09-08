@@ -93,7 +93,8 @@
       </div>
     </section>
     <section id="gameLoading" class="lobby" hidden aria-labelledby="gameLoadingTitle"><div class="lobby-card login-card"><img class="entry-logo" src="/soldat-logo.svg" alt="Soldat" /><p class="eyebrow">JOINING ROOM</p><h1 id="gameLoadingTitle">Loading the game…</h1><p id="gameLoadingStatus" role="status">Preparing the map and connecting to the room.</p><p><a href="/">Return to lobby</a></p></div></section>
-    <aside id="weaponHud" class="weapon-hud" hidden aria-labelledby="weaponHudTitle"><h2 id="weaponHudTitle">Weapons</h2><div id="weaponHudList"></div><p id="weaponHudHint">Q / wheel · primary / secondary</p></aside>
+    <aside id="weaponHud" class="weapon-hud" hidden aria-label="Weapons"><div id="weaponHudList"></div><p id="weaponHudHint">Q / wheel · primary / secondary</p></aside>
+    <div id="weaponPreview" class="weapon-preview" role="status" aria-live="polite" aria-atomic="true" hidden><img id="weaponPreviewImage" alt="" /><span id="weaponPreviewName"></span></div>
     <div id="leaderboardHud" class="leaderboard-hud" hidden>Press <kbd>Tab</kbd> to see global leaderboard</div>
     <dialog id="leaderboardDialog" class="score-dialog" aria-labelledby="leaderboardTitle">
       <header class="score-header"><div><p class="eyebrow">ALL TIME · PUBLIC ROOMS</p><h2 id="leaderboardTitle">Global leaderboard</h2></div><button id="leaderboardClose" type="button" aria-label="Close leaderboard">×</button></header>
