@@ -1,5 +1,6 @@
 import { effectiveWeaponIds, modeWeaponIds, selectableWeapon, ROOM_WEAPON_IDS, weaponShortcut, weaponShortcutSlot } from "../src/shared/weaponRules";
 import { createLeaderboard } from "./leaderboard";
+import { readWeaponPreference, saveWeaponPreference } from "../src/shared/weaponPreference";
 import { privatePlayerName } from "../src/shared/playerIdentity";
 import { InputClock, inputMessageWithHistory } from "../src/shared/inputStream";
 import {
@@ -385,6 +386,7 @@ let localPredicted: SimPlayer | undefined;
 let audio: AudioManager;
 let weapons: WeaponDefinition[] = [];
 let selectedWeaponIndex = input.weaponIndex;
+let restorePreferredWeapon = false;
 let selectedMap = ""; // Set only from server room/map responses.
 let playerName = "";
 let canvasWidth = 0;
@@ -1141,6 +1143,7 @@ function handleServerMessage(message: ServerMessage): void {
   switch (message.type) {
     case "welcome":
       localId = message.id;
+      restorePreferredWeapon = true;
       roomAllowedWeapons = message.allowedWeapons ?? ROOM_WEAPON_IDS;
       weaponHudSignature = "";
       resetKillPresentation();
@@ -1234,6 +1237,13 @@ function handleServerMessage(message: ServerMessage): void {
       }
       reconcileLocalPlayer(message.players.find((player) => player.id === localId));
       updateOwnedWeaponUi(message.players.find((player) => player.id === localId));
+      if (restorePreferredWeapon && localPredicted) {
+        restorePreferredWeapon = false;
+        try {
+          const preferred = readWeaponPreference(localStorage, currentWeaponChoices());
+          if (preferred) selectWeaponFromMenu(preferred.index);
+        } catch { /* Browser storage can be disabled. */ }
+      }
       playersLabel.textContent = String(message.players.length);
       break;
     case "event":
@@ -3808,6 +3818,7 @@ function selectWeaponFromMenu(index: number): void {
   }
   const weapon = weapons[index];
   if (!currentWeaponChoices().some(choice => choice.index === index)) return;
+  try { saveWeaponPreference(localStorage, weapon); } catch { /* Browser storage can be disabled. */ }
   if (weapon.name === "Combat Knife" || index === localPredicted.primaryWeaponIndex || index === localPredicted.secondaryWeaponIndex) {
     selectWeapon(index);
     return;

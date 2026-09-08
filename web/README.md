@@ -100,7 +100,12 @@ seven days and are held in server memory, so restarting the server signs everyon
 out. This is intended for the existing single-process room server. Each transport
 connection uses a single-use, 60-second admission ticket from the authenticated
 HTTP session for public rooms, or its room/name grant for private rooms. Sign out
-invalidates the X session and its public-room tickets.
+invalidates the X session and its public-room tickets. Login sessions persist across
+server restarts in `web/data/auth.sqlite` (override with `AUTH_DB_PATH`) and expire
+seven days after sign-in. Keep this file on persistent storage when deploying.
+Only session-token hashes and account identities are stored, not X access tokens
+or email. In-progress OAuth flows and game tickets remain short-lived and in-memory.
+Existing in-memory logins require one new sign-in after upgrading.
 
 ## Create and share rooms
 

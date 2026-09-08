@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { Auth, X_SCOPES } from "../src/server/auth";
 import { AuthenticatedEndpoint } from "../src/server/authenticatedEndpoint";
 import { PROTOCOL_VERSION } from "../src/shared/protocol";
@@ -13,9 +17,9 @@ async function ticket(auth: Auth, session: string) {
   const identity = auth.identity(sessionId)!;
   return auth.issueTicket({ roomId: "general", name: `@${identity.username}`, identity, sessionId });
 }
-function oauthAuth(now?: () => number, fail = false) {
+function oauthAuth(now?: () => number, fail = false, sessionDbPath?: string) {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
-  const auth = new Auth({ clientId: "client", clientSecret: "secret", now,
+  const auth = new Auth({ clientId: "client", clientSecret: "secret", now, sessionDbPath,
     fetch: (async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(url), init });
       if (fail) return new Response("Provider failed", { status: 500 });
@@ -107,6 +111,42 @@ describe("X authentication", () => {
 });
 
 describe("X sessions and room tickets", () => {
+  test("persists sessions across restarts without extending expiry, and persists logout", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "soldat-auth-"));
+    const path = join(directory, "nested/auth.sqlite");
+    let now = 1000;
+    let auth = oauthAuth(() => now, false, path).auth;
+    try {
+      const session = cookie((await callback(auth, await begin(auth)))!, "soldat_session");
+      const expiring = cookie((await callback(auth, await begin(auth)))!, "soldat_session");
+      const oldTicket = await ticket(auth, session);
+      auth.close();
+      now += 1000;
+      auth = oauthAuth(() => now, false, path).auth;
+      expect(auth.identity(auth.sessionId(request("/", session))!)).toEqual({ username: "X_handle", xId: "1234", provider: "x" });
+      expect(auth.consumeTicket(oldTicket)).toBeUndefined();
+      expect(auth.consumeTicket(await ticket(auth, session))).toMatchObject({ name: "@X_handle" });
+      const db = new Database(path, { readonly: true });
+      try {
+        const rows = JSON.stringify(db.query("SELECT * FROM auth_sessions").all());
+        expect(rows).not.toContain(session.split("=")[1]);
+        expect(rows).not.toContain("provider-token");
+        expect(rows).not.toContain("email");
+      } finally { db.close(); }
+      await auth.handle(request("/auth/logout", session, "POST"));
+      auth.close();
+      auth = oauthAuth(() => now, false, path).auth;
+      expect(auth.sessionId(request("/", session))).toBeUndefined();
+      expect(auth.sessionId(request("/", expiring))).toBeDefined();
+      auth.close();
+      now = 1000 + 7 * 24 * 60 * 60 * 1000;
+      auth = oauthAuth(() => now, false, path).auth;
+      expect(auth.sessionId(request("/", expiring))).toBeUndefined();
+    } finally {
+      auth.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
   test("rejects forged sessions and no longer grants a global username bypass", async () => {
     const auth = new Auth();
     expect((await (await auth.handle(request("/api/auth/session", "soldat_session=forged")))!.json()).user).toBeNull();

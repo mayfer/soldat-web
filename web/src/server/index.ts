@@ -30,6 +30,7 @@ const tls = httpsCertFile && httpsKeyFile
   ? { cert: Bun.file(httpsCertFile), key: Bun.file(httpsKeyFile) }
   : undefined;
 const auth = new Auth({
+  sessionDbPath: Bun.env.AUTH_DB_PATH ?? resolve(import.meta.dir, "../../data/auth.sqlite"),
   clientId: Bun.env.X_CLIENT_ID,
   clientSecret: Bun.env.X_CLIENT_SECRET,
 });

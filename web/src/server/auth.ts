@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { SessionStore } from "./sessionStore";
 
 // Deliberately excludes users.email and offline.access. Tokens are used only
 // to look up the username, then discarded; no email field is requested/stored.
@@ -7,11 +8,11 @@ const SESSION_SECONDS = 7 * 24 * 60 * 60;
 const LOGIN_SECONDS = 10 * 60;
 const randomToken = () => randomBytes(32).toString("base64url");
 export type Identity = { username: string; provider: "x" | "bypass"; xId?: string };
-type Session = { identity: Identity; expiresAt: number };
 type Login = { verifier: string; returnTo: string; redirectUri: string; expiresAt: number };
 export type RoomAdmission = { roomId: string; name: string; sessionId?: string; identity?: Identity };
 type Ticket = { admission: RoomAdmission; expiresAt: number };
 export type AuthOptions = {
+  sessionDbPath?: string;
   clientId?: string;
   clientSecret?: string;
   fetch?: typeof fetch;
@@ -19,7 +20,8 @@ export type AuthOptions = {
 };
 
 export class Auth {
-  private sessions = new Map<string, Session>();
+  private sessions: SessionStore;
+  private nextSessionPrune = 0;
   private logins = new Map<string, Login>();
   private tickets = new Map<string, Ticket>();
   private now: () => number;
@@ -28,7 +30,11 @@ export class Auth {
   constructor(private options: AuthOptions = {}) {
     this.now = options.now ?? Date.now;
     this.fetch = options.fetch ?? fetch;
+    this.sessions = new SessionStore(options.sessionDbPath);
+    this.prune();
   }
+
+  close(): void { this.sessions.close(); }
 
   get configured(): boolean { return Boolean(this.options.clientId); }
 
@@ -40,7 +46,7 @@ export class Auth {
   identity(id: string): Identity | undefined {
     const session = this.sessions.get(id);
     if (!session || session.expiresAt <= this.now()) {
-      this.sessions.delete(id);
+      if (session) this.sessions.delete(id);
       return undefined;
     }
     return session.identity;
@@ -159,7 +165,12 @@ export class Auth {
   }
 
   private prune(): void {
-    for (const entries of [this.sessions, this.logins, this.tickets]) {
+    const now = this.now();
+    if (now >= this.nextSessionPrune) {
+      this.sessions.prune(now);
+      this.nextSessionPrune = now + 60_000;
+    }
+    for (const entries of [this.logins, this.tickets]) {
       for (const [key, value] of entries) if (value.expiresAt <= this.now()) entries.delete(key);
       // Bound memory even when unauthenticated callers repeatedly begin logins.
       while (entries.size > 10_000) entries.delete(entries.keys().next().value!);
