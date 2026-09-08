@@ -43,8 +43,8 @@
     </main>
     <dialog id="signInDialog" class="create-dialog sign-in-dialog" aria-labelledby="signInTitle" aria-describedby="signInDetails signInPrivacy">
       <header class="score-header"><h2 id="signInTitle">Sign in with X</h2><button id="closeSignIn" type="button" aria-label="Close sign-in">×</button></header>
-      <p id="signInDetails">Public servers require sign-in with X. Without an X login, you can only play in private rooms.</p>
-      <p id="signInPrivacy" class="auth-privacy"><strong>Your email will not be requested.</strong><span>We use your X handle as your player name, so you can recognize who you’re playing with.</span></p>
+      <p id="signInDetails">Sign in with X for public rooms. No login needed for private rooms.</p>
+      <p id="signInPrivacy" class="auth-privacy"><strong><img class="auth-privacy-icon" src="/mail-off.svg" width="20" height="20" alt="" aria-hidden="true" />Your email is not requested or collected.</strong><span>Your X handle is your player name.</span></p>
       <p id="signInStatus" class="lobby-error" role="status"></p>
       <a id="xLogin" class="x-auth-button" href="/auth/x" aria-describedby="signInPrivacy"><img src="/x-logo.svg" width="20" height="20" alt="" aria-hidden="true" /><span>Sign in with X</span></a>
       <button id="signInPrivateRoom" type="button">Create a private room</button>
@@ -55,7 +55,7 @@
             <label><span>Name</span><input id="roomName" maxlength="40" value="Soldat Room" required /></label>
             <label><span>Visibility</span><select id="roomVisibility"><option value="public">Public</option><option value="private">Private</option></select></label>
             <p id="visibilityHelp" class="room-help"></p>
-            <p id="publicRoomPrivacy" class="auth-privacy" hidden><strong>Your email will not be requested.</strong><span>We use your X handle as your player name, so you can recognize who you’re playing with.</span></p>
+            <p id="publicRoomPrivacy" class="auth-privacy" hidden><strong><img class="auth-privacy-icon" src="/mail-off.svg" width="20" height="20" alt="" aria-hidden="true" />Your email is not requested or collected.</strong><span>Your X handle is your player name.</span></p>
             <a id="publicRoomLogin" class="x-auth-button" href="/auth/x?returnTo=/room" aria-label="Sign in with X to create a public room" aria-describedby="publicRoomPrivacy" hidden><img src="/x-logo.svg" width="20" height="20" alt="" aria-hidden="true" /><span>Sign in with X</span></a>
             <label><span>Game mode</span><select id="roomMode"></select></label>
             <label class="check"><input id="shuffleModes" type="checkbox" /><span>Shuffle all modes after each round</span></label>
