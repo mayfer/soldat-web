@@ -1006,6 +1006,13 @@ function applySoldatControls(
       player.legsAnimation === "getUp"
     ) {
       applyProneControl(player);
+    } else if (input.jet && hasPendingJumpThrust(player)) {
+      // A jump-to-jet handoff completes the launch even if Jump was released.
+      if (player.legsAnimation === "jump") {
+        applyVerticalJumpControl(player);
+      } else {
+        applySideJumpControl(player, direction, input.left ? -1 : input.right ? 1 : player.vx < 0 ? -1 : direction);
+      }
     } else if (input.right && input.jump) {
       applySideJumpControl(player, direction, 1);
     } else if (input.left && input.jump) {
@@ -1241,6 +1248,11 @@ function applyProneTransitions(player: SimPlayer, direction: -1 | 1): void {
   }
 }
 
+function hasPendingJumpThrust(player: SimPlayer): boolean {
+  return (player.legsAnimation === "jump" && player.legsFrame < 12) ||
+    (player.legsAnimation === "jumpSide" && player.legsFrame < 11);
+}
+
 function applySoldatJetControl(
   player: SimPlayer,
   direction: -1 | 1,
@@ -1275,6 +1287,7 @@ function applySoldatJetControl(
   }
 
   if (
+    !hasPendingJumpThrust(player) &&
     player.legsAnimation !== "getUp" &&
     player.bodyAnimation !== "roll" &&
     player.bodyAnimation !== "rollBack"
@@ -1414,7 +1427,7 @@ function applySideJumpControl(
     player.legsFrame < 11
   ) {
     player.forceX = soldatSingle(movementDirection * SOLDAT_JUMP_DIR_SPEED);
-    player.forceY = soldatSingle(-SOLDAT_JUMP_DIR_SPEED / 1.2);
+    player.forceY = soldatSingle((player.forceY ?? 0) - SOLDAT_JUMP_DIR_SPEED / 1.2);
   }
 }
 
@@ -1444,7 +1457,7 @@ function applyVerticalJumpControl(player: SimPlayer): void {
     // physics, but begin them three animation frames earlier. The stock 9..14
     // window adds 133 ms of crouch latency before any upward response.
     if (player.legsFrame > 5 && player.legsFrame < 12) {
-      player.forceY = soldatSingle(-SOLDAT_JUMP_SPEED);
+      player.forceY = soldatSingle((player.forceY ?? 0) - SOLDAT_JUMP_SPEED);
     }
     if (player.legsFrame === SOLDAT_ANIMATION_DEFS.jump.frames) {
       applyLegsAnimation(player, "fall", 1);

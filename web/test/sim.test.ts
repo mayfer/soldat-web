@@ -861,6 +861,33 @@ describe("player movement simulation", () => {
     expect(player.forceY).toBe(0);
   });
 
+  test("early jet handoffs preserve launch thrust with Jump held or released", () => {
+    for (const sideways of [false, true]) {
+      for (const releaseJump of [false, true]) {
+        for (const handoffTick of [1, 3, 6, 9]) {
+          const jumping = testPlayer(0, 0);
+          jumping.input.jump = true;
+          jumping.input.right = sideways;
+          jumping.input.aimX = 100;
+          const flying = structuredClone(jumping);
+          for (let tick = 0; tick < 16; tick++) {
+            if (tick === handoffTick) {
+              flying.input.jet = true;
+              flying.input.jump = !releaseJump;
+            }
+            stepPlayer(jumping, airMap(), 1 / 60);
+            stepPlayer(flying, airMap(), 1 / 60);
+            // Jet thrust must add lift, never truncate the launch impulse window.
+            expect(flying.vy).toBeLessThanOrEqual(jumping.vy + 0.0001);
+            expect(flying.y).toBeLessThanOrEqual(jumping.y + 0.0001);
+            if (sideways && tick < 11) expect(flying.vx).toBeCloseTo(jumping.vx, 5);
+          }
+          expect(flying.jetFuel).toBeLessThan(jumping.jetFuel);
+        }
+      }
+    }
+  });
+
   test("leaves the jump final frame observable until the next Control tick", () => {
     const player = testPlayer(0, 0);
     player.input.jump = true;
