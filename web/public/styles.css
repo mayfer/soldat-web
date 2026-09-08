@@ -166,7 +166,7 @@ input:focus-visible {
 .leaderboard-preview-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: #f7f0cb; }
 .leaderboard-preview-row > span { color: #9fb5c0; }
 .leaderboard-more { display: block; margin-top: 9px; color: #e9da83; font-size: 11px; }
-.leaderboard-hud { position: fixed; z-index: 10; right: 16px; top: 16px; width: 255px; height: auto; padding: 12px; text-align: left; background: #101a21d9; border-color: #62747d80; box-shadow: 0 4px 16px #0005; }
+.leaderboard-hud { position: fixed; z-index: 10; right: 16px; bottom: 16px; padding: 6px 10px; color: #c4cdb1; font-size: 11px; background: #111a12b8; border-radius: 6px; pointer-events: none; }
 .leaderboard-hud .leaderboard-meta { display: block; font-size: 10px; margin-top: 5px; }
 .leaderboard-hud[hidden], #gameLoading[hidden], .match-scoreboard[hidden] { display: none; }
 .score-dialog, .match-scoreboard { color: #f5f3e8; border: 1px solid #61717b; padding: 24px; background: #141d23; box-shadow: 0 20px 70px #000b; width: min(900px, calc(100vw - 24px)); max-height: calc(100dvh - 32px); overflow: auto; }
@@ -187,8 +187,16 @@ input:focus-visible {
 .leaderboard-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 18px; font-size: 12px; }
 button:disabled { opacity: .4; cursor: default; }
 .match-scoreboard { position: fixed; z-index: 25; top: 50%; left: 50%; transform: translate(-50%, -50%); }
+.match-scoreboard { width: min(1160px, calc(100vw - 32px)); padding: 24px; border: 0; border-radius: 12px; color: var(--menu-text); background: radial-gradient(ellipse at 60% 0, #30372b55, transparent 60%), #1c221b; }
+.match-scoreboard .match-standing { padding: 20px; background: #111a12; border-radius: 12px; }
+.match-scoreboard .score-header { margin-bottom: 12px; }
+.match-scoreboard .leaderboard-meta, #matchTeams { color: var(--menu-muted); font-size: 11px; line-height: 1.6; }
+.match-scoreboard .score-table th { background: #1c281a; color: #939e7e; font-size: 10px; }
+.match-scoreboard .score-table td { font-size: 12px; }
+.match-scoreboard .score-table th, .match-scoreboard .score-table td { border-color: #303c29; }
+.match-scoreboard .scoreboard-self { background: #303c29; color: #e1cb88; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-@media (max-width: 600px) { .leaderboard-hud { width: 205px; top: 8px; right: 8px; padding: 8px; } .leaderboard-hud .leaderboard-more { font-size: 9px; } .score-dialog, .match-scoreboard { padding: 14px; } .leaderboard-tools { flex-wrap: wrap; } .score-table th, .score-table td { padding: 9px 7px; } }
+@media (max-width: 600px) { .leaderboard-hud { bottom: 8px; right: 8px; padding: 6px; font-size: 10px; } .leaderboard-hud .leaderboard-more { font-size: 9px; } .score-dialog, .match-scoreboard { padding: 14px; } .leaderboard-tools { flex-wrap: wrap; } .score-table th, .score-table td { padding: 9px 7px; } }
 
 /* Lobby hierarchy uses dark room surfaces and an unboxed leaderboard. */
 :root { --menu-text: #e0e0cf; --menu-muted: #9a9e89; --menu-border: #44483a; --menu-red: #c43d2e; --menu-accent: #cecc8a; }

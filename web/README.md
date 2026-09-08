@@ -292,6 +292,6 @@ attribution, and the unofficial-project disclaimer.
 
 ### In-game leaderboards
 
-The login, lobby, and room loading screens show the global leaders by all-time points. During play, the top-right panel shows the top three; click it for the full searchable, sortable leaderboard with all six statistics and pagination. Scores refresh every 15 seconds. Private rooms do not contribute to global totals. `/stats` remains available as a standalone dashboard.
+The lobby shows global leaders by all-time points. During play, a small bottom-right hint points to Tab without covering recent kills. The Tab screen shows homepage-style global rankings in its right column, with ten slots and Show 50 more. Scores refresh every 15 seconds. Private rooms do not contribute to global totals. `/stats` remains available as a standalone dashboard.
 
-Hold **Tab** during play for the current match scoreboard (players, teams, score, deaths, alive/respawning status, map, round, time, and team totals). Release Tab to return. **Escape** closes the global leaderboard or toggles settings. The match keeps running while either scoreboard is open.
+Hold **Tab** during play for two-column standings: the current match on the left (players, teams, score, deaths, alive/respawning status, map, round, time, and team totals), and the global leaderboard on the right. Release Tab to return. **Escape** closes the global leaderboard or toggles settings. The match keeps running while either scoreboard is open.

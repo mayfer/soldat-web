@@ -94,11 +94,7 @@
     </section>
     <section id="gameLoading" class="lobby" hidden aria-labelledby="gameLoadingTitle"><div class="lobby-card login-card"><img class="entry-logo" src="/soldat-logo.svg" alt="Soldat" /><p class="eyebrow">JOINING ROOM</p><h1 id="gameLoadingTitle">Loading the game…</h1><p id="gameLoadingStatus" role="status">Preparing the map and connecting to the room.</p><p><a href="/">Return to lobby</a></p></div></section>
     <aside id="weaponHud" class="weapon-hud" hidden aria-labelledby="weaponHudTitle"><h2 id="weaponHudTitle">Weapons</h2><div id="weaponHudList"></div><p id="weaponHudHint">Q / wheel · primary / secondary</p></aside>
-    <button id="leaderboardHud" class="leaderboard-hud" hidden type="button" data-open-leaderboard aria-haspopup="dialog" aria-label="Global top three. Open full leaderboard">
-      <span class="eyebrow">GLOBAL TOP 3</span><span data-leaderboard-preview>Loading scores…</span>
-      <span class="leaderboard-meta" data-leaderboard-status>All-time points · Public rooms</span>
-      <span class="leaderboard-more">Full leaderboard ↗ · Hold Tab for match</span>
-    </button>
+    <div id="leaderboardHud" class="leaderboard-hud" hidden>Press <kbd>Tab</kbd> to see global leaderboard</div>
     <dialog id="leaderboardDialog" class="score-dialog" aria-labelledby="leaderboardTitle">
       <header class="score-header"><div><p class="eyebrow">ALL TIME · PUBLIC ROOMS</p><h2 id="leaderboardTitle">Global leaderboard</h2></div><button id="leaderboardClose" type="button" aria-label="Close leaderboard">×</button></header>
       <p class="leaderboard-meta">Private rooms do not contribute to these totals. The match continues while this is open.</p>
@@ -112,9 +108,22 @@
       <p id="leaderboardStatus" class="leaderboard-meta" role="status"></p>
     </dialog>
     <section id="matchScoreboard" class="match-scoreboard" hidden aria-labelledby="matchTitle">
-      <header class="score-header"><h2 id="matchTitle">Current match</h2><span>Release Tab to return</span></header>
-      <p id="matchDetails" class="leaderboard-meta"></p><p id="matchTeams"></p>
-      <div class="score-table-scroll"><table class="score-table"><thead><tr><th scope="col">Player</th><th scope="col">Team</th><th scope="col">Score</th><th scope="col">Deaths</th><th scope="col">Status</th></tr></thead><tbody id="matchRows"></tbody></table></div>
+      <header class="score-header"><p class="eyebrow">LIVE STANDINGS</p><span>Release Tab to return · Match continues</span></header>
+      <div class="lobby-grid">
+        <section class="game-panel match-standing" aria-labelledby="matchTitle">
+          <header class="panel-heading"><h2 id="matchTitle">Current match</h2><span class="live-label">LIVE</span></header>
+          <p id="matchDetails" class="leaderboard-meta"></p><p id="matchTeams"></p>
+          <div class="score-table-scroll"><table class="score-table"><thead><tr><th scope="col">Player</th><th scope="col">Team</th><th scope="col">Score</th><th scope="col">Deaths</th><th scope="col">Status</th></tr></thead><tbody id="matchRows"></tbody></table></div>
+        </section>
+        <section class="game-panel lobby-leaderboard" aria-labelledby="matchGlobalTitle">
+          <header class="panel-heading"><h2 id="matchGlobalTitle">Global leaderboard</h2><span class="live-label">LIVE</span></header>
+          <div class="ranking-subhead"><span>ALL-TIME POINTS</span><span>PUBLIC ROOMS ONLY</span></div>
+          <div class="score-table-scroll"><table class="lobby-score-table"><caption class="sr-only">Global player rankings</caption><thead><tr><th scope="col">#</th><th scope="col">PLAYER</th><th scope="col">KILLS</th><th scope="col">POINTS</th></tr></thead><tbody id="matchGlobalRows"></tbody></table></div>
+          <p id="matchGlobalStatus" class="leaderboard-meta" role="status">Loading scores…</p>
+          <button id="matchGlobalShowMore" class="show-more" type="button" disabled>Show 50 more <span aria-hidden="true">↓</span></button>
+          <button id="matchGlobalRetry" class="show-more" type="button" hidden>Retry leaderboard</button>
+        </section>
+      </div>
     </section>
     <aside
       id="configPanel"

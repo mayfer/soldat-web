@@ -45,6 +45,7 @@ export function createLeaderboard(clearControls: () => void) {
       row.append(cell(String(index + 1)), cell(player ? name(player) : "—"), cell(player ? player.kills : "—"), cell(player ? player.points : "—"));
       rows.append(row);
     }
+    $("matchGlobalRows").replaceChildren(rows.cloneNode(true));
     lobbyRows.replaceChildren(rows);
   }
   renderLobbyBoard([]);
@@ -54,6 +55,7 @@ export function createLeaderboard(clearControls: () => void) {
     previewPending = true;
     showMore.disabled = true;
     retry.disabled = true;
+    $<HTMLButtonElement>("matchGlobalShowMore").disabled = true;
     try {
       const response = await fetch("/api/stats?sort=points", { cache: "no-store" });
       if (!response.ok) throw new Error();
@@ -95,8 +97,13 @@ export function createLeaderboard(clearControls: () => void) {
       previewPending = false;
       showMore.disabled = !previewLoaded || visibleCount >= totalPlayers;
       retry.disabled = false;
+      $("matchGlobalStatus").textContent = $("lobbyLeaderboardStatus").textContent;
+      $<HTMLButtonElement>("matchGlobalShowMore").disabled = showMore.disabled;
+      $("matchGlobalRetry").hidden = retry.hidden;
     }
   }
+  $("matchGlobalShowMore").addEventListener("click", () => void refreshPreview(visibleCount + 50));
+  $("matchGlobalRetry").addEventListener("click", () => void refreshPreview());
   showMore.addEventListener("click", () => void refreshPreview(visibleCount + 50));
   retry.addEventListener("click", () => void refreshPreview());
 
