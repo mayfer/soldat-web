@@ -17,7 +17,7 @@ const req = (path: string, body?: unknown, cookie = "", requestOrigin = origin) 
 async function setup() {
   const stats = new StatsStore(":memory:"); stores.push(stats);
   const rooms = await RoomRegistry.create(stats); registries.push(rooms);
-  const auth = new Auth({ publicUrl: origin, clientId: "id", clientSecret: "secret", fetch: (async (url: unknown) => Response.json(String(url).endsWith("/token") ? { access_token: "token" } : { data: { id: "x-account", username: "RealUser" } })) as typeof fetch });
+  const auth = new Auth({ clientId: "id", clientSecret: "secret", fetch: (async (url: unknown) => Response.json(String(url).endsWith("/token") ? { access_token: "token" } : { data: { id: "x-account", username: "RealUser" } })) as typeof fetch });
   return { rooms, auth, routes: new RoomRoutes(rooms, auth), endpoint: new AuthenticatedEndpoint(rooms, auth), stats };
 }
 async function signIn(auth: Auth) {
@@ -34,6 +34,16 @@ async function createPrivate(routes: RoomRoutes) {
 }
 
 describe("room URLs and admission policies", () => {
+  test("remembered discovery works without an Origin header and cross-origin room creation is allowed", async () => {
+    const { routes } = await setup();
+    const { room } = await createPrivate(routes);
+    const response = (await routes.handle(new Request(`${origin}/api/rooms/remembered?id=${room.id}&id=unknown`)))!;
+    expect(response.status).toBe(200);
+    expect((await response.json()).rooms.map((entry: { id: string }) => entry.id)).toEqual([room.id]);
+    const empty = (await routes.handle(new Request(`${origin}/api/rooms/remembered`)))!;
+    expect(await empty.json()).toEqual({ rooms: [] });
+    expect((await routes.handle(req("/api/rooms", { visibility: "private" }, "", "https://other.example")))!.status).toBe(201);
+  });
   test("canonicalizes old room/map links and strips map parameters from room URLs", () => {
     expect(canonicalRoomPath(new URL("http://127.0.0.1:3000/?room=general&map=Airpirates.pms"))).toBe("/room/general");
     expect(canonicalRoomPath(new URL(`${origin}/room/friends-123?map=Airpirates.pms&authError=denied`))).toBe("/room/friends-123?authError=denied");
@@ -82,11 +92,12 @@ describe("room URLs and admission policies", () => {
     expect(auth.sessionId(req("/", undefined, cookie))).toBe(original);
     expect(privatePlayerName("Çağrı")).toBe("Çağrı");
   });
-  test("rejects cross-origin mutations and unknown rooms", async () => {
+  test("allows mutations without Origin and rejects unknown rooms", async () => {
     const { routes } = await setup();
-    for (const path of ["/api/rooms", "/api/auth/ticket"]) {
-      expect((await routes.handle(req(path, { visibility: "private" }, "", "https://evil.example")))!.status).toBe(403);
-    }
+    const creation = req("/api/rooms", { visibility: "private" });
+    creation.headers.delete("origin");
+    expect((await routes.handle(creation))!.status).toBe(201);
+    expect((await routes.handle(req("/api/auth/ticket", { roomId: "unknown", name: "Guest" }, "", "https://other.example")))!.status).toBe(404);
     expect((await routes.handle(req("/api/auth/ticket", { roomId: "unknown", name: "Guest" })))!.status).toBe(404);
   });
 });

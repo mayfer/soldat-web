@@ -15,7 +15,7 @@ async function ticket(auth: Auth, session: string) {
 }
 function oauthAuth(now?: () => number, fail = false) {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
-  const auth = new Auth({ publicUrl: origin, clientId: "client", clientSecret: "secret", now,
+  const auth = new Auth({ clientId: "client", clientSecret: "secret", now,
     fetch: (async (url: string | URL | Request, init?: RequestInit) => {
       calls.push({ url: String(url), init });
       if (fail) return new Response("Provider failed", { status: 500 });
@@ -56,6 +56,25 @@ describe("X authentication", () => {
     expect(JSON.stringify(result)).not.toContain("provider-token");
     expect((await callback(auth, login))!.headers.get("location")).toContain("authError=invalid");
     expect(calls).toHaveLength(2);
+  });
+  test("adapts to direct and proxy hosts and retains the original callback for token exchange", async () => {
+    const proxyHeaders: Record<string, string>[] = [
+      { host: "soldatweb.com", "x-forwarded-proto": "https" },
+      { host: "127.0.0.1:3000", "x-forwarded-host": "soldatweb.com, internal", "x-forwarded-proto": "https, http" },
+    ];
+    for (const headers of proxyHeaders) {
+      const { auth, calls } = oauthAuth();
+      const response = (await auth.handle(new Request("http://127.0.0.1:3000/auth/x", { headers })))!;
+      const url = new URL(response.headers.get("location")!);
+      expect(url.searchParams.get("redirect_uri")).toBe("https://soldatweb.com/auth/x/callback");
+      expect(response.headers.getSetCookie()[0]).toContain("; Secure");
+      await callback(auth, { state: url.searchParams.get("state")!, cookie: cookie(response, "soldat_oauth") });
+      expect((calls[0].init!.body as URLSearchParams).get("redirect_uri")).toBe("https://soldatweb.com/auth/x/callback");
+    }
+    const auth = new Auth({ clientId: "client" });
+    const response = (await auth.handle(new Request("http://localhost:3000/auth/x")))!;
+    expect(new URL(response.headers.get("location")!).searchParams.get("redirect_uri")).toBe("http://localhost:3000/auth/x/callback");
+    expect(response.headers.getSetCookie()[0]).not.toContain("; Secure");
   });
   test("rejects missing/mismatched state cookies and expired callbacks without contacting X", async () => {
     let now = 0;
@@ -111,15 +130,15 @@ describe("X sessions and room tickets", () => {
     now += 7 * 24 * 60 * 60 * 1000;
     expect(auth.sessionId(request("/", next))).toBeUndefined();
   });
-  test("rejects cross-origin logout and preserves direct room OAuth destinations", async () => {
+  test("allows cross-origin logout and preserves direct room OAuth destinations", async () => {
     const { auth } = oauthAuth();
     const login = await begin(auth, "/room/public-room-123");
     const response = (await callback(auth, login))!;
     expect(response.headers.get("location")).toBe("/room/public-room-123");
     const session = cookie(response, "soldat_session");
-    expect((await auth.handle(request("/auth/logout", session, "POST", "https://evil.example")))!.status).toBe(403);
+    expect((await auth.handle(request("/auth/logout", session, "POST", "https://evil.example")))!.status).toBe(303);
     expect((await auth.handle(request("/auth/logout", session)))!.status).toBe(405);
-    expect(auth.sessionId(request("/", session))).toBeDefined();
+    expect(auth.sessionId(request("/", session))).toBeUndefined();
   });
 });
 

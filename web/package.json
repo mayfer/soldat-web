@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "prod": "NODE_ENV=production bun run src/server/index.ts",
     "dev": "bash scripts/start-soldat-webtransport-dev.sh",
     "dev:ws": "bun run src/server/index.ts",
     "test": "bun test test",

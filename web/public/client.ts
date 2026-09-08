@@ -646,9 +646,10 @@ async function refreshLobby(): Promise<void> {
     const remembered = rememberedRoomCredentials();
     const [publicResponse, privateResponse] = await Promise.all([
       fetchJson<RoomListResponse>("/api/rooms"),
-      fetchJson<RoomListResponse>("/api/rooms/remembered", {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ rooms: remembered }),
-      }).catch(() => ({ rooms: [] as RoomSummary[] })),
+      remembered.length
+        ? fetchJson<RoomListResponse>(`/api/rooms/remembered?${new URLSearchParams(remembered.map(({ id }) => ["id", id]))}`)
+          .catch(() => ({ rooms: [] as RoomSummary[] }))
+        : Promise.resolve({ rooms: [] as RoomSummary[] }),
     ]);
     lobbyRooms = [...publicResponse.rooms, ...privateResponse.rooms].sort((a, b) => b.humanPlayerCount - a.humanPlayerCount || Number(b.permanent) - Number(a.permanent) || a.name.localeCompare(b.name));
     renderLobbyRooms();
@@ -848,6 +849,7 @@ function bindEvents(): void {
   window.addEventListener("mouseup", () => { mouse.down = false; mouse.rightDown = false; });
   window.addEventListener("pointerdown", () => audio.unlock());
   configClose.addEventListener("click", () => setConfigPanelOpen(false));
+  document.querySelector<HTMLButtonElement>("#resumeGame")!.addEventListener("click", () => setConfigPanelOpen(false));
   canvas.addEventListener("mousemove", (event) => {
     const rect = canvas.getBoundingClientRect();
     mouse.x = event.clientX - rect.left;

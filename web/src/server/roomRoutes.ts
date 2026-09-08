@@ -11,8 +11,11 @@ export class RoomRoutes {
     const path = url.pathname;
     if (path !== "/api/auth/ticket" && path !== "/api/rooms" && !path.startsWith("/api/rooms/")) return undefined;
     if (request.method !== "GET" && request.method !== "POST") return this.json({ error: "Method not allowed" }, 405);
-    if (request.method === "POST" && !this.auth.sameOrigin(request)) return this.json({ error: "Invalid origin" }, 403);
     if (path === "/api/rooms" && request.method === "GET") return this.json({ rooms: this.rooms.publicRooms() });
+    if (path === "/api/rooms/remembered" && request.method === "GET") {
+      const credentials = url.searchParams.getAll("id").slice(0, 50).map((id) => ({ id }));
+      return this.json({ rooms: this.rooms.rememberedRooms(credentials) });
+    }
     if (path === "/api/rooms/remembered" && request.method === "POST") {
       const body = await request.json().catch(() => null);
       const credentials = Array.isArray(body?.rooms) ? body.rooms.filter((entry: any) => typeof entry?.id === "string").slice(0, 50) : [];

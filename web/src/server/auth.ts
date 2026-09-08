@@ -8,13 +8,12 @@ const LOGIN_SECONDS = 10 * 60;
 const randomToken = () => randomBytes(32).toString("base64url");
 export type Identity = { username: string; provider: "x" | "bypass"; xId?: string };
 type Session = { identity: Identity; expiresAt: number };
-type Login = { verifier: string; returnTo: string; expiresAt: number };
+type Login = { verifier: string; returnTo: string; redirectUri: string; expiresAt: number };
 export type RoomAdmission = { roomId: string; name: string; sessionId?: string; identity?: Identity };
 type Ticket = { admission: RoomAdmission; expiresAt: number };
 export type AuthOptions = {
   clientId?: string;
   clientSecret?: string;
-  publicUrl?: string;
   fetch?: typeof fetch;
   now?: () => number;
 };
@@ -25,26 +24,13 @@ export class Auth {
   private tickets = new Map<string, Ticket>();
   private now: () => number;
   private fetch: typeof fetch;
-  private origin?: string;
 
   constructor(private options: AuthOptions = {}) {
     this.now = options.now ?? Date.now;
     this.fetch = options.fetch ?? fetch;
-    if (options.publicUrl) {
-      const url = new URL(options.publicUrl);
-      if (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname))) {
-        throw new Error("AUTH_PUBLIC_URL must use HTTPS (HTTP is allowed on localhost)");
-      }
-      this.origin = url.origin;
-    }
-    if (options.clientId && !this.origin) throw new Error("X login requires AUTH_PUBLIC_URL");
   }
 
-  get configured(): boolean { return Boolean(this.options.clientId && this.origin); }
-
-  sameOrigin(request: Request): boolean {
-    return request.headers.get("origin") === (this.origin ?? new URL(request.url).origin);
-  }
+  get configured(): boolean { return Boolean(this.options.clientId); }
 
   sessionId(request: Request): string | undefined {
     const id = this.cookie(request, "soldat_session");
@@ -86,7 +72,6 @@ export class Auth {
     }
     if (url.pathname === "/auth/logout") {
       if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
-      if (!this.sameOrigin(request)) return this.json({ error: "Invalid origin" }, 403);
       const id = this.sessionId(request);
       if (id) this.sessions.delete(id);
       return this.redirect("/", [this.setCookie(request, "soldat_session", "", 0)]);
@@ -95,11 +80,12 @@ export class Auth {
       if (!this.configured) return this.redirect(`${safeReturnTo(url.searchParams.get("returnTo"))}?authError=unavailable`);
       const state = randomToken();
       const verifier = randomToken();
-      this.logins.set(state, { verifier, returnTo: safeReturnTo(url.searchParams.get("returnTo")), expiresAt: this.now() + LOGIN_SECONDS * 1000 });
+      const redirectUri = `${requestOrigin(request)}/auth/x/callback`;
+      this.logins.set(state, { verifier, redirectUri, returnTo: safeReturnTo(url.searchParams.get("returnTo")), expiresAt: this.now() + LOGIN_SECONDS * 1000 });
       const authorize = new URL("https://x.com/i/oauth2/authorize");
       authorize.search = new URLSearchParams({
         response_type: "code", client_id: this.options.clientId!,
-        redirect_uri: `${this.origin}/auth/x/callback`, scope: X_SCOPES, state,
+        redirect_uri: redirectUri, scope: X_SCOPES, state,
         code_challenge: createHash("sha256").update(verifier).digest("base64url"),
         code_challenge_method: "S256",
       }).toString();
@@ -123,7 +109,7 @@ export class Auth {
         }
         const tokenResponse = await this.fetch("https://api.x.com/2/oauth2/token", {
           method: "POST", headers, signal: AbortSignal.timeout(10_000),
-          body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: this.options.clientId!, redirect_uri: `${this.origin}/auth/x/callback`, code_verifier: login.verifier }),
+          body: new URLSearchParams({ grant_type: "authorization_code", code, client_id: this.options.clientId!, redirect_uri: login.redirectUri, code_verifier: login.verifier }),
         });
         if (!tokenResponse.ok) throw new Error("Token exchange failed");
         const token = await tokenResponse.json() as { access_token?: unknown };
@@ -158,7 +144,7 @@ export class Auth {
   }
 
   private setCookie(request: Request, name: string, value: string, maxAge: number): string {
-    const secure = (this.origin ?? new URL(request.url).origin).startsWith("https:");
+    const secure = requestOrigin(request).startsWith("https:");
     return `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
   }
 
@@ -179,6 +165,15 @@ export class Auth {
       while (entries.size > 10_000) entries.delete(entries.keys().next().value!);
     }
   }
+}
+
+// Trust the reverse proxy to supply the browser-facing host and protocol.
+function requestOrigin(request: Request): string {
+  const url = new URL(request.url);
+  const first = (name: string) => request.headers.get(name)?.split(",")[0]?.trim();
+  const host = first("x-forwarded-host") || request.headers.get("host") || url.host;
+  const protocol = first("x-forwarded-proto") || url.protocol.slice(0, -1);
+  return new URL(`${protocol}://${host}`).origin;
 }
 
 function safeReturnTo(value: string | null): string {

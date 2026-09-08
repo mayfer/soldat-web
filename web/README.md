@@ -83,9 +83,11 @@ require X login. Room lists and room configuration are readable without login.
 2. Register the exact callback URL, such as
    `http://localhost:3000/auth/x/callback` for local development or
    `https://your-host.example/auth/x/callback` for deployment.
-3. Set `AUTH_PUBLIC_URL` to that site's origin, and set `X_CLIENT_ID` and
-   `X_CLIENT_SECRET` in `web/.env` or the server environment. These are OAuth 2.0
-   credentials, not the OAuth 1.0 API key/secret. Restart the server.
+3. Set `X_CLIENT_ID` and `X_CLIENT_SECRET` in `web/.env` or the server
+   environment. These are OAuth 2.0 credentials, not the OAuth 1.0 API key/secret.
+   Restart the server. Callback URLs adapt to the request host, trusting
+   `X-Forwarded-Host` and `X-Forwarded-Proto` when present. The reverse proxy
+   should overwrite these headers. Register each site's callback URL with X.
 
 The implementation follows [X's OAuth 2.0 PKCE flow](https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code)
 with S256, browser-bound state, and the `tweet.read users.read` scopes used for

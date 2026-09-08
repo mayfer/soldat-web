@@ -32,7 +32,6 @@ const tls = httpsCertFile && httpsKeyFile
 const auth = new Auth({
   clientId: Bun.env.X_CLIENT_ID,
   clientSecret: Bun.env.X_CLIENT_SECRET,
-  publicUrl: Bun.env.AUTH_PUBLIC_URL,
 });
 const stats = new StatsStore(Bun.env.STATS_DB_PATH ?? resolve(import.meta.dir, "../../data/stats.sqlite"));
 const rooms = await RoomRegistry.create(stats);
@@ -71,12 +70,6 @@ const server = Bun.serve<SocketData>({
     if (roomResponse) return roomResponse;
     const authResponse = await auth.handle(request);
     if (authResponse) return authResponse;
-
-    if (url.pathname.startsWith("/api/") || url.pathname === "/net") {
-      if ((request.method !== "GET" || url.pathname === "/net") && !auth.sameOrigin(request)) {
-        return json({ error: "Invalid origin" }, 403);
-      }
-    }
 
     if (url.pathname === "/net") {
       const upgraded = server.upgrade(request, {
